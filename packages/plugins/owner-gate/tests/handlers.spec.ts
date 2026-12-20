@@ -1,0 +1,366 @@
+import { createHash } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { createGateHandlers, type GateCtx, type GateApiRequestInput } from "../src/handlers.js";
+import { sha256Hex } from "../src/logic/auth.js";
+import { GATE_LINE } from "../src/logic/task.js";
+import manifest from "../src/manifest.js";
+
+const COMPANY = "company-1";
+const ISSUE = "issue-1";
+const OBSERVER = "observer-agent-1";
+const EXECUTOR = "executor-agent-1";
+// Fixture credential for tests only (not a real deployment token).
+const FIXTURE_TOKEN = "fixture-stage-token-for-tests";
+
+interface FakeDoc {
+  body: string;
+  updatedAt: string;
+}
+
+function makeFakeCtx() {
+  const state = new Map<string, unknown>();
+  const docs = new Map<string, FakeDoc>();
+  const issues = new Map<string, { id: string; companyId: string; status: string }>();
+  const comments: Array<{ issueId: string; body: string; companyId: string }> = [];
+  let dbRows: Array<Record<string, unknown>> = [];
+
+  const key = (s: { scopeKind: string; scopeId?: string; stateKey: string }) =>
+    `${s.scopeKind}:${s.scopeId ?? ""}:${s.stateKey}`;
+
+  const ctx = {
+    state: {
+      async get(input: { scopeKind: string; scopeId?: string; stateKey: string }) {
+        return state.get(key(input)) ?? null;
+      },
+      async set(input: { scopeKind: string; scopeId?: string; stateKey: string }, value: unknown) {
+        state.set(key(input), value);
+      },
+      async delete(input: { scopeKind: string; scopeId?: string; stateKey: string }) {
+        state.delete(key(input));
+      },
+    },
+    config: {
+      async get() {
+        return {
+          observerAgentIds: [OBSERVER],
+          stageTokenSha256: sha256Hex(FIXTURE_TOKEN),
+        };
+      },
+    },
+    logger: {
+      info() {},
+      warn() {},
+      error() {},
+      debug() {},
+    },
+    issues: {
+      async get(issueId: string) {
+        return issues.get(issueId) ?? null;
+      },
+      async list(input: { companyId: string }) {
+        return [...issues.values()].filter((i) => i.companyId === input.companyId);
+      },
+      async createComment(issueId: string, body: string, companyId: string) {
+        comments.push({ issueId, body, companyId });
+        return { id: `comment-${comments.length}` };
+      },
+      documents: {
+        async get(issueId: string, docKey: string) {
+          const doc = docs.get(`${issueId}:${docKey}`);
+          if (!doc) return null;
+          return {
+            id: `doc-${docKey}`,
+            companyId: COMPANY,
+            issueId,
+            key: docKey,
+            body: doc.body,
+            updatedAt: new Date(doc.updatedAt),
+          };
+        },
+      },
+    },
+    db: {
+      namespace: "plugin_owner_gate_test",
+      async query() {
+        return dbRows;
+      },
+      async execute() {
+        return { rowCount: 0 };
+      },
+    },
+  };
+
+  return {
+    ctx: ctx as unknown as GateCtx,
+    state,
+    docs,
+    issues,
+    comments,
+    setDbRows(rows: Array<Record<string, unknown>>) {
+      dbRows = rows;
+    },
+    putIssue(status = "in_progress") {
+      issues.set(ISSUE, { id: ISSUE, companyId: COMPANY, status });
+    },
+    putTask(body: string) {
+      docs.set(`${ISSUE}:task`, { body, updatedAt: "2026-12-20T09:00:00.000Z" });
+    },
+    putReport(body: string, updatedAt: string) {
+      docs.set(`${ISSUE}:report`, { body, updatedAt });
+    },
+    traps(): Array<{ kind: string; detail: string; runId?: string }> {
+      const value = state.get(`issue:${ISSUE}:gate.traps`);
+      return Array.isArray(value) ? (value as Array<{ kind: string; detail: string; runId?: string }>) : [];
+    },
+    stages(): Record<string, unknown> {
+      const value = state.get(`issue:${ISSUE}:gate.stages`);
+      return (value as Record<string, unknown>) ?? {};
+    },
+  };
+}
+
+function event(eventType: string, occurredAt: string, payload: Record<string, unknown>, entityId: string = ISSUE) {
+  return {
+    eventId: `evt-${eventType}-${occurredAt}`,
+    eventType: eventType as never,
+    occurredAt,
+    entityId,
+    entityType: "issue",
+    companyId: COMPANY,
+    payload,
+  } as Parameters<ReturnType<typeof createGateHandlers>["handleEvent"]>[0];
+}
+
+function stageRequest(overrides: Partial<GateApiRequestInput>): GateApiRequestInput {
+  return {
+    routeKey: "stage",
+    method: "POST",
+    path: "/gate/stage",
+    params: {},
+    query: {},
+    body: { issueId: ISSUE, companyId: COMPANY, stage: "report_read", by: "controller" },
+    actor: { actorType: "agent", actorId: EXECUTOR, agentId: EXECUTOR },
+    companyId: COMPANY,
+    headers: {},
+    ...overrides,
+  };
+}
+
+const VALID_REPORT = `---\ncompletion: 100\nstatus_after: done\nblockers: []\nopen_questions: []\nescalate: none\nevidence: [x]\n---\nDone.\n`;
+
+describe("run-end traps (SPEC-001 §3.4)", () => {
+  it("run finished without report update -> no_report", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleEvent(
+      event("agent.run.started", "2026-12-20T10:00:00.000Z", { runId: "run-1", issueId: ISSUE, agentId: EXECUTOR }),
+    );
+    await handlers.handleEvent(
+      event("agent.run.finished", "2026-12-20T10:30:00.000Z", {
+        runId: "run-1",
+        issueId: ISSUE,
+        agentId: EXECUTOR,
+        status: "succeeded",
+        startedAt: "2026-12-20T10:00:00.000Z",
+      }),
+    );
+
+    expect(fake.traps().map((t) => t.kind)).toContain("no_report");
+    expect(fake.stages().executed).toBeTruthy();
+  });
+
+  it("report written but issue stays in_progress -> report_without_disposition", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("in_progress");
+    fake.putReport(VALID_REPORT, "2026-12-20T10:20:00.000Z");
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleEvent(
+      event("agent.run.started", "2026-12-20T10:00:00.000Z", { runId: "run-2", issueId: ISSUE, agentId: EXECUTOR }),
+    );
+    await handlers.handleEvent(
+      event("agent.run.finished", "2026-12-20T10:30:00.000Z", {
+        runId: "run-2",
+        issueId: ISSUE,
+        agentId: EXECUTOR,
+        status: "succeeded",
+        startedAt: "2026-12-20T10:00:00.000Z",
+      }),
+    );
+
+    expect(fake.traps().map((t) => t.kind)).toContain("report_without_disposition");
+    expect(fake.traps().map((t) => t.kind)).not.toContain("no_report");
+  });
+
+  it("invalid report at run end -> report_contract trap", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("in_review");
+    fake.putReport(
+      "---\ncompletion: 95\nstatus_after: done\nblockers: []\nopen_questions: []\nescalate: none\nevidence: []\n---\nBad.\n",
+      "2026-12-20T10:20:00.000Z",
+    );
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleEvent(
+      event("agent.run.started", "2026-12-20T10:00:00.000Z", { runId: "run-3", issueId: ISSUE, agentId: EXECUTOR }),
+    );
+    await handlers.handleEvent(
+      event("agent.run.finished", "2026-12-20T10:30:00.000Z", {
+        runId: "run-3",
+        issueId: ISSUE,
+        agentId: EXECUTOR,
+        status: "succeeded",
+        startedAt: "2026-12-20T10:00:00.000Z",
+      }),
+    );
+
+    expect(fake.traps().map((t) => t.kind)).toContain("report_contract");
+  });
+
+  it("checked_out with empty task doc -> handoff_empty; without GATE line -> no_gate_line", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleEvent(
+      event("issue.checked_out", "2026-12-20T10:00:00.000Z", { runId: "run-4" }),
+    );
+    expect(fake.traps().map((t) => t.kind)).toContain("handoff_empty");
+
+    fake.putTask("no gate line here\nthresholdMin: 60\n");
+    await handlers.handleEvent(
+      event("issue.checked_out", "2026-12-20T10:05:00.000Z", { runId: "run-5" }),
+    );
+    expect(fake.traps().map((t) => t.kind)).toContain("no_gate_line");
+    expect(fake.traps().map((t) => t.kind)).not.toContain("handoff_mismatch");
+  });
+});
+
+describe("stage route authorization (SPEC-001 §3.5, D-08)", () => {
+  it("executor agent outside observerAgentIds -> 403 + stage_auth_denied", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+
+    const res = await handlers.handleApiRequest(stageRequest({}));
+    expect(res.status).toBe(403);
+    expect(fake.traps().map((t) => t.kind)).toContain("stage_auth_denied");
+    expect(fake.stages().report_read).toBeUndefined();
+  });
+
+  it("bad stage token -> 403 (negative control for token check)", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+
+    const res = await handlers.handleApiRequest(
+      stageRequest({ headers: { "x-gate-stage-token": "definitely-wrong" } }),
+    );
+    expect(res.status).toBe(403);
+    expect(fake.stages().report_read).toBeUndefined();
+  });
+
+  it("observer agent -> 200 and stage recorded", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+
+    const res = await handlers.handleApiRequest(
+      stageRequest({ actor: { actorType: "agent", actorId: OBSERVER, agentId: OBSERVER } }),
+    );
+    expect(res.status).toBe(200);
+    expect(fake.stages().report_read).toBeTruthy();
+  });
+
+  it("correct stage token from non-observer agent -> 200", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+
+    const res = await handlers.handleApiRequest(
+      stageRequest({ headers: { "x-gate-stage-token": FIXTURE_TOKEN } }),
+    );
+    expect(res.status).toBe(200);
+    expect(fake.stages().report_read).toBeTruthy();
+  });
+
+  it("missing companyId on stage route -> 400", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+
+    const res = await handlers.handleApiRequest(
+      stageRequest({
+        companyId: "",
+        body: { issueId: ISSUE, stage: "report_read", by: "controller" },
+        actor: { actorType: "agent", actorId: OBSERVER, agentId: OBSERVER },
+      }),
+    );
+    expect(res.status).toBe(400);
+  });
+});
+
+describe("manifest route declarations (SPEC-001 §3.5)", () => {
+  it("all routes: auth agent, checkoutPolicy none, companyResolution present", () => {
+    const routes = manifest.apiRoutes ?? [];
+    expect(routes.map((r) => r.routeKey).sort()).toEqual(["overdue", "stage", "task-hash", "traps"]);
+    for (const route of routes) {
+      expect(route.auth).toBe("agent");
+      expect(route.checkoutPolicy).toBe("none");
+      expect(route.companyResolution).toBeTruthy();
+    }
+    const stage = routes.find((r) => r.routeKey === "stage");
+    expect(stage?.companyResolution).toEqual({ from: "body", key: "companyId" });
+    const overdueRoute = routes.find((r) => r.routeKey === "overdue");
+    expect(overdueRoute?.companyResolution).toEqual({ from: "query", key: "companyId" });
+  });
+
+  it("capabilities include SPEC-001 §3.6 minimum and exclude forbidden ones", () => {
+    const required = [
+      "issues.read",
+      "issue.documents.read",
+      "issue.comments.create",
+      "events.subscribe",
+      "plugin.state.read",
+      "plugin.state.write",
+      "api.routes.register",
+      "jobs.schedule",
+      "database.namespace.read",
+    ];
+    for (const cap of required) expect(manifest.capabilities).toContain(cap);
+    expect(manifest.capabilities).not.toContain("issues.update");
+    expect(manifest.capabilities).not.toContain("http.outbound");
+    expect(manifest.database?.coreReadTables).toContain("heartbeat_runs");
+    expect(manifest.jobs?.some((j) => j.jobKey === "gate-reconcile")).toBe(true);
+  });
+
+  it("fixture token hash helper is stable", () => {
+    expect(sha256Hex(FIXTURE_TOKEN)).toBe(createHash("sha256").update(FIXTURE_TOKEN, "utf8").digest("hex"));
+    expect(GATE_LINE.startsWith("GATE:")).toBe(true);
+  });
+});
+
+describe("reconcile job (SPEC-001 §3.1 P3)", () => {
+  it("interrupted run row -> executed stage + run_interrupted trap", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    fake.setDbRows([
+      {
+        id: "run-9",
+        company_id: COMPANY,
+        agent_id: EXECUTOR,
+        status: "interrupted",
+        started_at: new Date("2026-12-20T09:00:00.000Z"),
+        finished_at: null,
+        context_snapshot: { issueId: ISSUE },
+      },
+    ]);
+    const handlers = createGateHandlers(fake.ctx);
+    await handlers.handleJob();
+
+    expect(fake.stages().executed).toBeTruthy();
+    expect(fake.traps().map((t) => t.kind)).toContain("run_interrupted");
+  });
+});

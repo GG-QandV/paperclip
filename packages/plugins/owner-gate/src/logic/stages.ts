@@ -1,0 +1,188 @@
+// Pure stage-transition logic for owner-gate (SPEC-001 §3.1).
+// No I/O here: worker/handlers feed events and heartbeat_runs rows in.
+
+export const GATE_STAGES = [
+  "initiated",
+  "started",
+  "executed",
+  "recorded",
+  "report_read",
+  "decided",
+  "closed",
+] as const;
+
+export type GateStage = (typeof GATE_STAGES)[number];
+
+export interface GateStageRecord {
+  at: string;
+  by: string;
+  thresholdMin: number;
+}
+
+export type StageMap = Partial<Record<GateStage, GateStageRecord>>;
+
+export interface GateThresholds {
+  started: number;
+  executed: number;
+  recorded: number;
+  report_read: number;
+  decided: number;
+  closed: number;
+}
+
+/** Defaults from SPEC-001 §3.1 (executed is overridden by task.thresholdMin when present). */
+export const DEFAULT_THRESHOLDS: GateThresholds = {
+  started: 30,
+  executed: 120,
+  recorded: 15,
+  report_read: 60,
+  decided: 240,
+  closed: 240,
+};
+
+/** Who is expected to advance each stage (reported as `owner` in overdue list). */
+export const STAGE_OWNER: Record<GateStage, string> = {
+  initiated: "controller",
+  started: "executor",
+  executed: "executor",
+  recorded: "executor",
+  report_read: "controller",
+  decided: "controller",
+  closed: "controller",
+};
+
+export function isGateStage(value: unknown): value is GateStage {
+  return typeof value === "string" && (GATE_STAGES as readonly string[]).includes(value);
+}
+
+/**
+ * Apply a stage transition. Idempotent: the first record for a stage wins
+ * (checked_out / run.started pairs are not 1:1, SPEC-001 §3.1).
+ */
+export function applyStage(
+  stages: StageMap,
+  stage: GateStage,
+  at: string,
+  by: string,
+  thresholdMin: number,
+): StageMap {
+  if (stages[stage]) return stages;
+  return { ...stages, [stage]: { at, by, thresholdMin } };
+}
+
+const EVENT_STAGE: Record<string, GateStage> = {
+  "issue.created": "initiated",
+  "issue.checked_out": "started",
+  "agent.run.started": "started",
+  "agent.run.finished": "executed",
+  "agent.run.failed": "executed",
+  "agent.run.cancelled": "executed",
+};
+
+/** Map a domain event type to its stage, or null when it maps to none. */
+export function stageForEvent(eventType: string): GateStage | null {
+  return EVENT_STAGE[eventType] ?? null;
+}
+
+export interface OverdueEntry {
+  stage: GateStage;
+  overdueMin: number;
+  owner: string;
+  sinceStage: GateStage;
+}
+
+/** Threshold minutes recorded for a stage (initiated has no predecessor: 0). */
+export function stageThreshold(stage: GateStage, thresholds: GateThresholds): number {
+  return stage === "initiated" ? 0 : thresholds[stage];
+}
+
+function thresholdFor(stage: GateStage, thresholds: GateThresholds, taskThresholdMin?: number | null): number {
+  if (stage === "executed" && taskThresholdMin != null && Number.isFinite(taskThresholdMin)) {
+    return taskThresholdMin;
+  }
+  return stageThreshold(stage, thresholds);
+}
+
+/**
+ * Overdue = now - at(previous stage) > thresholdMin(next stage) and the next
+ * stage is absent. Exactly at the threshold is NOT overdue (strictly greater).
+ */
+export function overdue(
+  stages: StageMap,
+  now: Date,
+  thresholds: GateThresholds = DEFAULT_THRESHOLDS,
+  taskThresholdMin?: number | null,
+): OverdueEntry[] {
+  const entries: OverdueEntry[] = [];
+  for (let i = 1; i < GATE_STAGES.length; i++) {
+    const stage = GATE_STAGES[i]!;
+    const prevStage = GATE_STAGES[i - 1]!;
+    if (stages[stage]) continue;
+    const prev = stages[prevStage];
+    if (!prev) continue;
+    const thresholdMin = thresholdFor(stage, thresholds, taskThresholdMin);
+    const elapsedMin = (now.getTime() - Date.parse(prev.at)) / 60000;
+    if (elapsedMin > thresholdMin) {
+      entries.push({
+        stage,
+        overdueMin: Math.floor(elapsedMin - thresholdMin),
+        owner: STAGE_OWNER[stage],
+        sinceStage: prevStage,
+      });
+    }
+    // Only the first missing stage can be overdue; later ones have no predecessor timestamp.
+    return entries;
+  }
+  return entries;
+}
+
+// ---------------------------------------------------------------------------
+// Reconcile (SPEC-001 §3.1 P3): derive stages from heartbeat_runs rows when
+// plugin events were missed (worker stopped, delivery is at-most-once).
+// ---------------------------------------------------------------------------
+
+export interface HeartbeatRunRow {
+  runId: string;
+  status: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface ReconcileTrap {
+  kind: "run_interrupted";
+  runId: string;
+  detail: string;
+}
+
+const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
+
+export function reconcileRunRow(
+  stages: StageMap,
+  row: HeartbeatRunRow,
+  nowIso: string,
+  thresholds: GateThresholds = DEFAULT_THRESHOLDS,
+): { stages: StageMap; traps: ReconcileTrap[] } {
+  let next = stages;
+  const traps: ReconcileTrap[] = [];
+  const by = "reconcile";
+
+  if (row.startedAt) {
+    next = applyStage(next, "started", row.startedAt, by, thresholds.started);
+  }
+
+  if (row.status === "interrupted") {
+    next = applyStage(next, "executed", row.finishedAt ?? nowIso, by, thresholds.executed);
+    traps.push({
+      kind: "run_interrupted",
+      runId: row.runId,
+      detail: `heartbeat run ${row.runId} is interrupted`,
+    });
+    return { stages: next, traps };
+  }
+
+  if (TERMINAL_RUN_STATUSES.has(row.status)) {
+    next = applyStage(next, "executed", row.finishedAt ?? nowIso, by, thresholds.executed);
+  }
+
+  return { stages: next, traps };
+}

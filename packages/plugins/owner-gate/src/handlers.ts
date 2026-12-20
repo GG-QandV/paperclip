@@ -1,0 +1,693 @@
+// Owner-gate event/route/job handlers (SPEC-001 §3.1, §3.5).
+// Pure logic lives in ./logic/*; this module wires it to the plugin SDK ctx
+// and is exercised directly by tests with a fake ctx.
+import type { PluginContext, PluginEvent } from "@paperclipai/plugin-sdk";
+import { authorizeStagePost } from "./logic/auth.js";
+import { parseGateConfig, type GateConfig } from "./logic/config.js";
+import {
+  parseReport,
+  validateReport,
+  REPORT_VIOLATIONS,
+  type ReportData,
+} from "./logic/report.js";
+import {
+  applyStage,
+  isGateStage,
+  overdue,
+  reconcileRunRow,
+  stageForEvent,
+  type GateStage,
+  type GateThresholds,
+  type StageMap,
+  stageThreshold,
+  type HeartbeatRunRow,
+} from "./logic/stages.js";
+import {
+  classifyTaskDoc,
+  hasGateLine,
+  parseThresholdMin,
+  type TaskHashRecord,
+} from "./logic/task.js";
+import { appendTrap, makeTrap, trapsSince, type Trap } from "./logic/traps.js";
+
+export type GateCtx = Pick<PluginContext, "state" | "issues" | "config" | "logger" | "db">;
+
+interface KnownIssue {
+  issueId: string;
+  companyId: string;
+}
+
+interface IssueMeta {
+  taskThresholdMin: number | null;
+}
+
+interface ReportMeta {
+  at: string;
+  runId: string | null;
+  completion: number | null;
+  statusAfter: string | null;
+  violations: string[];
+}
+
+interface RunRecord {
+  startedAt: string;
+  finishedAt?: string;
+  status?: string;
+}
+
+const STAGES_KEY = "gate.stages";
+const TRAPS_KEY = "gate.traps";
+const TASK_HASH_KEY = "gate.taskHash";
+const REPORT_META_KEY = "gate.reportMeta";
+const META_KEY = "gate.meta";
+const RUNS_KEY = "gate.runs";
+const KNOWN_ISSUES_KEY = "gate.knownIssues";
+const MAX_KNOWN_ISSUES = 1000;
+const COMMENT_EXEMPT_KINDS = new Set<Trap["kind"]>(["overdue", "stage_auth_denied"]);
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value != null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+function toIso(value: unknown): string | null {
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
+  }
+  return null;
+}
+
+export interface GateApiRequestInput {
+  routeKey: string;
+  method: string;
+  path: string;
+  params: Record<string, string>;
+  query: Record<string, string | string[]>;
+  body: unknown;
+  actor: {
+    actorType: "user" | "agent";
+    actorId: string;
+    agentId?: string | null;
+    userId?: string | null;
+    runId?: string | null;
+  };
+  companyId: string;
+  headers: Record<string, string>;
+}
+
+export interface GateApiResponse {
+  status?: number;
+  body?: unknown;
+}
+
+export function createGateHandlers(ctx: GateCtx) {
+  const configCache = new Map<string, GateConfig>();
+  // kind-per-run comment dedup (in-memory; traps state dedups across restarts)
+  const commented = new Map<string, Set<string>>();
+
+  const nowIso = () => new Date().toISOString();
+
+  async function getConfig(companyId?: string): Promise<GateConfig> {
+    const key = companyId ?? "";
+    const cached = configCache.get(key);
+    if (cached) return cached;
+    let parsed: GateConfig;
+    try {
+      parsed = parseGateConfig(await ctx.config.get(companyId));
+    } catch {
+      parsed = parseGateConfig(null);
+    }
+    configCache.set(key, parsed);
+    return parsed;
+  }
+
+  function clearConfigCache(): void {
+    configCache.clear();
+  }
+
+  function issueState(issueId: string, stateKey: string) {
+    return { scopeKind: "issue" as const, scopeId: issueId, stateKey };
+  }
+
+  async function getStages(issueId: string): Promise<StageMap> {
+    const value = await ctx.state.get(issueState(issueId, STAGES_KEY));
+    return asRecord(value) as StageMap;
+  }
+
+  async function setStages(issueId: string, stages: StageMap): Promise<void> {
+    await ctx.state.set(issueState(issueId, STAGES_KEY), stages);
+  }
+
+  async function getTraps(issueId: string): Promise<Trap[]> {
+    const value = await ctx.state.get(issueState(issueId, TRAPS_KEY));
+    return Array.isArray(value) ? (value as Trap[]) : [];
+  }
+
+  async function getMeta(issueId: string): Promise<IssueMeta> {
+    const value = await ctx.state.get(issueState(issueId, META_KEY));
+    const rec = asRecord(value);
+    const t = rec.taskThresholdMin;
+    return { taskThresholdMin: typeof t === "number" && Number.isFinite(t) ? t : null };
+  }
+
+  async function setMeta(issueId: string, meta: IssueMeta): Promise<void> {
+    await ctx.state.set(issueState(issueId, META_KEY), meta);
+  }
+
+  async function getKnownIssues(): Promise<KnownIssue[]> {
+    const value = await ctx.state.get({ scopeKind: "instance", stateKey: KNOWN_ISSUES_KEY });
+    return Array.isArray(value) ? (value as KnownIssue[]) : [];
+  }
+
+  async function registerKnownIssue(issueId: string, companyId: string): Promise<void> {
+    if (!issueId || !companyId) return;
+    const known = await getKnownIssues();
+    if (known.some((k) => k.issueId === issueId)) return;
+    const next = [...known, { issueId, companyId }].slice(-MAX_KNOWN_ISSUES);
+    await ctx.state.set({ scopeKind: "instance", stateKey: KNOWN_ISSUES_KEY }, next);
+  }
+
+  async function recordTrap(
+    issueId: string,
+    companyId: string,
+    trap: Trap,
+    options?: { comment?: boolean },
+  ): Promise<boolean> {
+    const traps = await getTraps(issueId);
+    // Idempotent per (kind, runId): repeated events/jobs must not duplicate.
+    if (
+      trap.runId &&
+      traps.some((t) => t.kind === trap.kind && t.runId === trap.runId && t.detail === trap.detail)
+    ) {
+      return false;
+    }
+    if (
+      trap.kind === "overdue" &&
+      traps.some((t) => t.kind === "overdue" && t.detail === trap.detail)
+    ) {
+      return false;
+    }
+    await ctx.state.set(issueState(issueId, TRAPS_KEY), appendTrap(traps, trap));
+
+    const wantComment = options?.comment ?? !COMMENT_EXEMPT_KINDS.has(trap.kind);
+    if (wantComment && companyId) {
+      const dedupKey = `${issueId}:${trap.runId ?? "-"}`;
+      const kinds = commented.get(dedupKey) ?? new Set<string>();
+      if (!kinds.has(trap.kind)) {
+        kinds.add(trap.kind);
+        commented.set(dedupKey, kinds);
+        try {
+          await ctx.issues.createComment(
+            issueId,
+            `owner-gate trap \`${trap.kind}\`: ${trap.detail}`,
+            companyId,
+          );
+        } catch (err) {
+          ctx.logger.warn(`owner-gate: failed to comment trap ${trap.kind} on ${issueId}`, {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+    return true;
+  }
+
+  async function applyStageToIssue(
+    issueId: string,
+    companyId: string,
+    stage: GateStage,
+    at: string,
+    by: string,
+  ): Promise<void> {
+    const config = await getConfig(companyId);
+    const stages = await getStages(issueId);
+    const next = applyStage(stages, stage, at, by, stageThreshold(stage, config.thresholds));
+    if (next !== stages) await setStages(issueId, next);
+  }
+
+  async function fetchTaskDocBody(issueId: string, companyId: string): Promise<string | null> {
+    const doc = await ctx.issues.documents.get(issueId, "task", companyId);
+    return doc?.body ?? null;
+  }
+
+  /** Handoff check (SPEC-001 §2/§3.2). `explicit` = POST task-hash re-baseline. */
+  async function checkTaskDoc(
+    issueId: string,
+    companyId: string,
+    at: string,
+    runId?: string,
+    options?: { explicit?: boolean; trapOnMismatch?: boolean },
+  ): Promise<TaskHashRecord | null> {
+    const body = await fetchTaskDocBody(issueId, companyId);
+    const storedRaw = await ctx.state.get(issueState(issueId, TASK_HASH_KEY));
+    const stored = (asRecord(storedRaw) as unknown as TaskHashRecord).sha256 ? (storedRaw as TaskHashRecord) : null;
+    const verdict = classifyTaskDoc(options?.explicit ? null : stored, body, at);
+
+    if (verdict.kind === "empty") {
+      await recordTrap(issueId, companyId, makeTrap("handoff_empty", at, "task document is missing or empty", runId));
+      return null;
+    }
+
+    if (body != null && !hasGateLine(body)) {
+      await recordTrap(issueId, companyId, makeTrap("no_gate_line", at, "task document first line is not the GATE reminder", runId));
+    }
+
+    const thresholdMin = body != null ? parseThresholdMin(body) : null;
+    if (thresholdMin != null) {
+      await setMeta(issueId, { taskThresholdMin: thresholdMin });
+    }
+
+    if (verdict.kind === "mismatch" && options?.trapOnMismatch !== false) {
+      await recordTrap(
+        issueId,
+        companyId,
+        makeTrap(
+          "handoff_mismatch",
+          at,
+          `task hash mismatch: stored ${verdict.stored.sha256.slice(0, 12)}…/${verdict.stored.bytes}B, current ${verdict.record.sha256.slice(0, 12)}…/${verdict.record.bytes}B`,
+          runId,
+        ),
+      );
+      return verdict.record;
+    }
+
+    if (verdict.kind === "stored_new" || options?.explicit) {
+      await ctx.state.set(issueState(issueId, TASK_HASH_KEY), verdict.record);
+    }
+    return verdict.record;
+  }
+
+  async function processReportDoc(
+    issueId: string,
+    companyId: string,
+    at: string,
+    runId: string | null,
+  ): Promise<{ data: ReportData | null; violations: string[] } | null> {
+    const doc = await ctx.issues.documents.get(issueId, "report", companyId);
+    if (!doc?.body) return null;
+    const { data } = parseReport(doc.body);
+    const violations = validateReport(data);
+    const meta: ReportMeta = {
+      at: toIso(doc.updatedAt as unknown) ?? at,
+      runId,
+      completion: data?.completion ?? null,
+      statusAfter: data?.status_after ?? null,
+      violations,
+    };
+    await ctx.state.set(issueState(issueId, REPORT_META_KEY), meta);
+
+    if (violations.length > 0) {
+      await recordTrap(
+        issueId,
+        companyId,
+        makeTrap("report_contract", meta.at, `report contract violations: ${violations.join(", ")}`, runId ?? undefined),
+      );
+    }
+    if (data?.escalate === "judge") {
+      await recordTrap(issueId, companyId, makeTrap("escalate_judge", meta.at, "report escalates to judge", runId ?? undefined));
+    }
+    void REPORT_VIOLATIONS;
+    return { data, violations };
+  }
+
+  async function getRuns(issueId: string): Promise<Record<string, RunRecord>> {
+    const value = await ctx.state.get(issueState(issueId, RUNS_KEY));
+    return asRecord(value) as Record<string, RunRecord>;
+  }
+
+  async function upsertRun(issueId: string, runId: string, patch: Partial<RunRecord>): Promise<RunRecord> {
+    const runs = await getRuns(issueId);
+    const current: RunRecord = runs[runId] ?? { startedAt: patch.startedAt ?? nowIso() };
+    const next = { ...current, ...patch };
+    runs[runId] = next;
+    await ctx.state.set(issueState(issueId, RUNS_KEY), runs);
+    return next;
+  }
+
+  async function pluginErrorTrap(issueId: string | null, companyId: string | null, err: unknown, at: string): Promise<void> {
+    ctx.logger.error("owner-gate handler error", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    if (issueId && companyId) {
+      try {
+        await recordTrap(
+          issueId,
+          companyId,
+          makeTrap("plugin_error", at, err instanceof Error ? err.message : String(err)),
+          { comment: false },
+        );
+      } catch {
+        // Logging already happened; a failed trap write must not mask the original error.
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Events
+  // -------------------------------------------------------------------------
+
+  async function handleEvent(event: PluginEvent): Promise<void> {
+    const at = event.occurredAt || nowIso();
+    const payload = asRecord(event.payload);
+    const companyId = event.companyId;
+    let issueId: string | null = null;
+    try {
+      switch (event.eventType) {
+        case "issue.created": {
+          issueId = asString(event.entityId);
+          if (!issueId) return;
+          await registerKnownIssue(issueId, companyId);
+          await applyStageToIssue(issueId, companyId, "initiated", at, asString(event.actorId) ?? "system");
+          // Baseline the task hash when the doc already exists; traps are left
+          // to checked_out / explicit task-hash (controller may write task later).
+          const body = await fetchTaskDocBody(issueId, companyId);
+          if (body && body.trim() !== "") {
+            const storedRaw = await ctx.state.get(issueState(issueId, TASK_HASH_KEY));
+            if (!asRecord(storedRaw).sha256) {
+              await checkTaskDoc(issueId, companyId, at, undefined, { trapOnMismatch: false });
+            }
+          }
+          return;
+        }
+
+        case "issue.checked_out": {
+          issueId = asString(event.entityId);
+          if (!issueId) return;
+          await registerKnownIssue(issueId, companyId);
+          await applyStageToIssue(issueId, companyId, "started", at, asString(event.actorId) ?? "executor");
+          const runId = asString(payload.runId) ?? undefined;
+          await checkTaskDoc(issueId, companyId, at, runId);
+          return;
+        }
+
+        case "issue.document.created":
+        case "issue.document.updated": {
+          issueId = asString(event.entityId);
+          if (!issueId) return;
+          const key = asString(payload.key);
+          const runId = asString(payload.runId);
+          await registerKnownIssue(issueId, companyId);
+          if (key === "task") {
+            const storedRaw = await ctx.state.get(issueState(issueId, TASK_HASH_KEY));
+            if (!asRecord(storedRaw).sha256) {
+              await checkTaskDoc(issueId, companyId, at, runId ?? undefined);
+            }
+            return;
+          }
+          if (key === "report") {
+            await applyStageToIssue(issueId, companyId, "recorded", at, asString(event.actorId) ?? "executor");
+            await processReportDoc(issueId, companyId, at, runId);
+          }
+          return;
+        }
+
+        case "agent.run.started": {
+          const runId = asString(payload.runId) ?? asString(event.entityId);
+          issueId = asString(payload.issueId);
+          if (!issueId || !runId) return;
+          await registerKnownIssue(issueId, companyId);
+          await applyStageToIssue(issueId, companyId, "started", at, asString(payload.agentId) ?? "executor");
+          await upsertRun(issueId, runId, { startedAt: at, status: "running" });
+          return;
+        }
+
+        case "agent.run.finished":
+        case "agent.run.failed":
+        case "agent.run.cancelled": {
+          const runId = asString(payload.runId) ?? asString(event.entityId);
+          issueId = asString(payload.issueId);
+          if (!issueId || !runId) return;
+          await registerKnownIssue(issueId, companyId);
+          const by = asString(payload.agentId) ?? "executor";
+          await applyStageToIssue(issueId, companyId, "executed", at, by);
+          const run = await upsertRun(issueId, runId, {
+            startedAt: asString(payload.startedAt) ?? at,
+            finishedAt: at,
+            status: asString(payload.status) ?? event.eventType,
+          });
+
+          if (event.eventType === "agent.run.failed") {
+            const errorText = asString(payload.error) ?? "run failed";
+            const errorCode = asString(payload.errorCode);
+            await recordTrap(
+              issueId,
+              companyId,
+              makeTrap("run_failed", at, errorCode ? `${errorCode}: ${errorText}` : errorText, runId),
+            );
+          }
+
+          // Authoritative report check at run end (avoids event-order races).
+          await processReportDoc(issueId, companyId, at, runId);
+          const metaRaw = await ctx.state.get(issueState(issueId, REPORT_META_KEY));
+          const reportMeta = asRecord(metaRaw) as unknown as ReportMeta;
+          const runStartedAt = Date.parse(run.startedAt);
+          const reportAt = reportMeta.at ? Date.parse(reportMeta.at) : NaN;
+
+          if (Number.isNaN(reportAt) || reportAt < runStartedAt) {
+            await recordTrap(
+              issueId,
+              companyId,
+              makeTrap("no_report", at, `run ${runId} ended without a report update`, runId),
+            );
+          } else {
+            // Report exists for this run: disposition check.
+            const issue = await ctx.issues.get(issueId, companyId);
+            if (issue && issue.status === "in_progress") {
+              await recordTrap(
+                issueId,
+                companyId,
+                makeTrap(
+                  "report_without_disposition",
+                  at,
+                  "report updated but issue is still in_progress after run end",
+                  runId,
+                ),
+              );
+            }
+          }
+          return;
+        }
+
+        default: {
+          const stage = stageForEvent(event.eventType);
+          if (stage && event.entityId) {
+            issueId = event.entityId;
+            await registerKnownIssue(issueId, companyId);
+            await applyStageToIssue(issueId, companyId, stage, at, asString(event.actorId) ?? "system");
+          }
+          return;
+        }
+      }
+    } catch (err) {
+      await pluginErrorTrap(issueId, companyId || null, err, at);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Reconcile job (SPEC-001 §3.1 P3)
+  // -------------------------------------------------------------------------
+
+  async function handleJob(): Promise<void> {
+    const at = nowIso();
+    try {
+      const known = await getKnownIssues();
+      const config = await getConfig(known[0]?.companyId);
+
+      let rows: Array<Record<string, unknown>> = [];
+      try {
+        rows = (await ctx.db.query(
+          `SELECT id, company_id, agent_id, status, started_at, finished_at, context_snapshot
+             FROM heartbeat_runs
+            WHERE started_at >= now() - interval '24 hours'
+            ORDER BY started_at ASC
+            LIMIT 500`,
+        )) as Array<Record<string, unknown>>;
+      } catch (err) {
+        ctx.logger.warn("owner-gate: heartbeat_runs read failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      for (const raw of rows) {
+        const snapshotRaw = raw.context_snapshot;
+        const snapshot =
+          typeof snapshotRaw === "string"
+            ? (JSON.parse(snapshotRaw || "{}") as Record<string, unknown>)
+            : asRecord(snapshotRaw);
+        const issueId = asString(snapshot.issueId);
+        const companyId = asString(raw.company_id) ?? known.find((k) => k.issueId === issueId)?.companyId;
+        const runId = asString(raw.id);
+        if (!issueId || !companyId || !runId) continue;
+        await registerKnownIssue(issueId, companyId);
+
+        const row: HeartbeatRunRow = {
+          runId,
+          status: asString(raw.status) ?? "",
+          startedAt: toIso(raw.started_at),
+          finishedAt: toIso(raw.finished_at),
+        };
+        const stages = await getStages(issueId);
+        const result = reconcileRunRow(stages, row, at, config.thresholds);
+        if (result.stages !== stages) await setStages(issueId, result.stages);
+        for (const trap of result.traps) {
+          await recordTrap(issueId, companyId, makeTrap(trap.kind, at, trap.detail, trap.runId));
+        }
+
+        const terminal = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
+        if (terminal.has(row.status) && row.startedAt) {
+          const metaRaw = await ctx.state.get(issueState(issueId, REPORT_META_KEY));
+          const reportMeta = asRecord(metaRaw) as unknown as ReportMeta;
+          const reportAt = reportMeta.at ? Date.parse(reportMeta.at) : NaN;
+          if (Number.isNaN(reportAt) || reportAt < Date.parse(row.startedAt)) {
+            await recordTrap(
+              issueId,
+              companyId,
+              makeTrap("no_report", at, `run ${runId} ended without a report update (reconcile)`, runId),
+            );
+          }
+        }
+      }
+
+      // Overdue sweep over known issues.
+      const thresholds: GateThresholds = config.thresholds;
+      for (const entry of known) {
+        const stages = await getStages(entry.issueId);
+        const meta = await getMeta(entry.issueId);
+        for (const item of overdue(stages, new Date(), thresholds, meta.taskThresholdMin)) {
+          await recordTrap(
+            entry.issueId,
+            entry.companyId,
+            makeTrap(
+              "overdue",
+              at,
+              `stage ${item.stage} overdue by ${item.overdueMin} min (since ${item.sinceStage})`,
+            ),
+            { comment: false },
+          );
+        }
+      }
+    } catch (err) {
+      ctx.logger.error("owner-gate: reconcile job failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // HTTP routes (SPEC-001 §3.5)
+  // -------------------------------------------------------------------------
+
+  async function companyIssueIds(companyId: string): Promise<string[]> {
+    const ids = new Set<string>();
+    try {
+      const issues = await ctx.issues.list({ companyId, limit: 200, offset: 0 });
+      for (const issue of issues) ids.add(issue.id);
+    } catch {
+      // fall through to known-issues registry
+    }
+    const known = await getKnownIssues();
+    for (const k of known) if (k.companyId === companyId) ids.add(k.issueId);
+    return [...ids];
+  }
+
+  async function handleApiRequest(input: GateApiRequestInput): Promise<GateApiResponse> {
+    const at = nowIso();
+    try {
+      switch (input.routeKey) {
+        case "overdue": {
+          const companyId = input.companyId;
+          if (!companyId) return { status: 400, body: { error: "Unable to resolve company" } };
+          const config = await getConfig(companyId);
+          const body: Array<{ issueId: string; stage: GateStage; overdueMin: number; owner: string }> = [];
+          for (const issueId of await companyIssueIds(companyId)) {
+            const stages = await getStages(issueId);
+            const meta = await getMeta(issueId);
+            for (const item of overdue(stages, new Date(), config.thresholds, meta.taskThresholdMin)) {
+              body.push({ issueId, stage: item.stage, overdueMin: item.overdueMin, owner: item.owner });
+            }
+          }
+          return { status: 200, body };
+        }
+
+        case "traps": {
+          const companyId = input.companyId;
+          if (!companyId) return { status: 400, body: { error: "Unable to resolve company" } };
+          const sinceRaw = input.query.since;
+          const since = Array.isArray(sinceRaw) ? sinceRaw[0] : sinceRaw;
+          const all: Trap[] = [];
+          for (const issueId of await companyIssueIds(companyId)) {
+            all.push(...(await getTraps(issueId)));
+          }
+          all.sort((a, b) => a.at.localeCompare(b.at));
+          return { status: 200, body: trapsSince(all, since ?? null) };
+        }
+
+        case "stage":
+        case "task-hash": {
+          const body = asRecord(input.body);
+          const companyId = input.companyId || asString(body.companyId) || "";
+          if (!companyId) return { status: 400, body: { error: "Unable to resolve company" } };
+          const issueId = asString(body.issueId);
+          if (!issueId) return { status: 400, body: { error: "issueId is required" } };
+
+          const config = await getConfig(companyId);
+          const verdict = authorizeStagePost({
+            actorAgentId: input.actor.agentId ?? null,
+            actorType: input.actor.actorType,
+            headers: input.headers,
+            config,
+          });
+          if (!verdict.ok) {
+            // Never include any credential value in the trap detail.
+            await recordTrap(
+              issueId,
+              companyId,
+              makeTrap("stage_auth_denied", at, `stage route denied: ${verdict.reason}`),
+              { comment: false },
+            );
+            return { status: 403, body: { error: "stage_auth_denied" } };
+          }
+
+          if (input.routeKey === "stage") {
+            const stageRaw = body.stage;
+            if (!isGateStage(stageRaw)) {
+              return { status: 400, body: { error: `unknown gate stage: ${String(stageRaw)}` } };
+            }
+            const stage = stageRaw as GateStage;
+            const by = asString(body.by) ?? input.actor.agentId ?? "controller";
+            const stageAt = toIso(body.at) ?? at;
+            const before = await getStages(issueId);
+            const next = applyStage(before, stage, stageAt, by, stageThreshold(stage, config.thresholds));
+            const applied = next !== before;
+            if (applied) await setStages(issueId, next);
+            return { status: 200, body: { issueId, stage, applied } };
+          }
+
+          const record = await checkTaskDoc(issueId, companyId, at, undefined, { explicit: true });
+          if (!record) return { status: 200, body: { issueId, empty: true } };
+          return { status: 200, body: { issueId, sha256: record.sha256, bytes: record.bytes } };
+        }
+
+        default:
+          return { status: 404, body: { error: `Unknown Owner Gate route: ${input.routeKey}` } };
+      }
+    } catch (err) {
+      ctx.logger.error("owner-gate: api request failed", {
+        routeKey: input.routeKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return { status: 500, body: { error: "owner-gate internal error" } };
+    }
+  }
+
+  return { handleEvent, handleApiRequest, handleJob, clearConfigCache };
+}
+
+export type GateHandlers = ReturnType<typeof createGateHandlers>;

@@ -1,0 +1,2 @@
+# Intentionally empty: owner-gate declares database.coreReadTables only
+# (heartbeat_runs). No plugin-namespace tables are migrated.
