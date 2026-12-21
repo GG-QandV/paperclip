@@ -17,7 +17,11 @@ interface FakeDoc {
   updatedAt: string;
 }
 
-function makeFakeCtx(options?: { stageTokenSha256?: string | null }) {
+function makeFakeCtx(options?: {
+  stageTokenSha256?: string | null;
+  /** Per-company threshold overrides (TASK-012 P3), keyed by GateThresholds field. */
+  thresholdsByCompany?: Record<string, Partial<Record<string, number>>>;
+}) {
   const state = new Map<string, unknown>();
   const docs = new Map<string, FakeDoc>();
   const issues = new Map<string, { id: string; companyId: string; status: string; updatedAt?: string }>();
@@ -41,11 +45,18 @@ function makeFakeCtx(options?: { stageTokenSha256?: string | null }) {
       },
     },
     config: {
-      async get() {
+      async get(companyId?: string) {
+        const t = companyId ? options?.thresholdsByCompany?.[companyId] : undefined;
         return {
           observerAgentIds: [OBSERVER],
           stageTokenSha256:
             options && "stageTokenSha256" in options ? options.stageTokenSha256 : sha256Hex(FIXTURE_TOKEN),
+          ...(t?.started != null ? { thresholdStartedMin: t.started } : {}),
+          ...(t?.executed != null ? { thresholdExecutedMin: t.executed } : {}),
+          ...(t?.recorded != null ? { thresholdRecordedMin: t.recorded } : {}),
+          ...(t?.report_read != null ? { thresholdReportReadMin: t.report_read } : {}),
+          ...(t?.decided != null ? { thresholdDecidedMin: t.decided } : {}),
+          ...(t?.closed != null ? { thresholdClosedMin: t.closed } : {}),
         };
       },
     },
@@ -105,6 +116,19 @@ function makeFakeCtx(options?: { stageTokenSha256?: string | null }) {
     putIssue(status = "in_progress", updatedAt?: string) {
       issues.set(ISSUE, { id: ISSUE, companyId: COMPANY, status, updatedAt });
     },
+    putIssueFor(issueId: string, companyId: string, status = "in_progress", updatedAt?: string) {
+      issues.set(issueId, { id: issueId, companyId, status, updatedAt });
+    },
+    trapsFor(issueId: string): Array<{ kind: string; at: string; eventAt?: string; detail: string }> {
+      const value = state.get(`issue:${issueId}:gate.traps`);
+      return Array.isArray(value)
+        ? (value as Array<{ kind: string; at: string; eventAt?: string; detail: string }>)
+        : [];
+    },
+    stagesFor(issueId: string): Record<string, unknown> {
+      const value = state.get(`issue:${issueId}:gate.stages`);
+      return (value as Record<string, unknown>) ?? {};
+    },
     issueGetCount() {
       return issueGetCount;
     },
@@ -114,9 +138,11 @@ function makeFakeCtx(options?: { stageTokenSha256?: string | null }) {
     putReport(body: string, updatedAt: string) {
       docs.set(`${ISSUE}:report`, { body, updatedAt });
     },
-    traps(): Array<{ kind: string; detail: string; runId?: string }> {
+    traps(): Array<{ kind: string; at: string; eventAt?: string; detail: string; runId?: string }> {
       const value = state.get(`issue:${ISSUE}:gate.traps`);
-      return Array.isArray(value) ? (value as Array<{ kind: string; detail: string; runId?: string }>) : [];
+      return Array.isArray(value)
+        ? (value as Array<{ kind: string; at: string; eventAt?: string; detail: string; runId?: string }>)
+        : [];
     },
     stages(): Record<string, unknown> {
       const value = state.get(`issue:${ISSUE}:gate.stages`);
@@ -647,15 +673,18 @@ describe("closed issues are never overdue (TASK-011)", () => {
       executed: { at: "2026-12-20T09:30:00.000Z", by: EXECUTOR, thresholdMin: 120 },
     });
 
+    const testStart = new Date().toISOString();
     await handlers.handleJob();
     await handlers.handleJob();
 
     const traps = fake.traps().filter((t) => t.kind === "closed_without_report");
     expect(traps).toHaveLength(1);
     expect((traps[0] as { issueId?: string }).issueId).toBe(ISSUE);
-    // Trap at = detection time (watchdog cursor), not the issue updatedAt;
+    // TASK-012 P1: trap at = detection time (>= test start, watchdog cursor),
+    // the issue event time is kept separately in eventAt = updatedAt;
     // stage times below keep updatedAt.
-    expect((traps[0] as { at: string }).at > UPDATED_AT).toBe(true);
+    expect(Date.parse(traps[0]!.at)).toBeGreaterThanOrEqual(Date.parse(testStart));
+    expect(traps[0]?.eventAt).toBe(UPDATED_AT);
     expect(fake.traps().filter((t) => t.kind === "overdue")).toHaveLength(0);
     expect((fake.stages().report_read as { by: string }).by).toBe("auto:reconcile:done");
     expect((fake.stages().report_read as { at: string }).at).toBe(UPDATED_AT);
@@ -678,5 +707,112 @@ describe("closed issues are never overdue (TASK-011)", () => {
 
     expect(fake.issueGetCount() - before).toBe(1);
     expect(fake.traps().filter((t) => t.kind === "closed_without_report")).toHaveLength(0);
+  });
+});
+
+describe("trap detection time vs event time (TASK-012 P1)", () => {
+  it("report_contract trap from an old doc: at >= test start, eventAt = doc updatedAt", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("in_review");
+    const docAt = "2026-12-20T10:20:00.000Z";
+    fake.putReport(
+      "---\ncompletion: 95\nstatus_after: done\nblockers: []\nopen_questions: []\nescalate: judge\nevidence: []\n---\nBad.\n",
+      docAt,
+    );
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleEvent(
+      event("agent.run.started", "2026-12-20T10:00:00.000Z", { runId: "run-p1", issueId: ISSUE, agentId: EXECUTOR }),
+    );
+    const testStart = new Date().toISOString();
+    await handlers.handleEvent(
+      event("agent.run.finished", "2026-12-20T10:30:00.000Z", {
+        runId: "run-p1",
+        issueId: ISSUE,
+        agentId: EXECUTOR,
+        status: "succeeded",
+        startedAt: "2026-12-20T10:00:00.000Z",
+      }),
+    );
+
+    for (const kind of ["report_contract", "escalate_judge"] as const) {
+      const traps = fake.traps().filter((t) => t.kind === kind);
+      expect(traps, kind).toHaveLength(1);
+      expect(Date.parse(traps[0]!.at), kind).toBeGreaterThanOrEqual(Date.parse(testStart));
+      expect(traps[0]?.eventAt, kind).toBe(docAt);
+    }
+  });
+});
+
+describe("per-company thresholds in reconcile (TASK-012 P3)", () => {
+  const BIG = "company-big";
+  const SMALL = "company-small";
+  const INITIATED = "2026-12-20T09:00:00.000Z";
+
+  it("overdue sweep uses each issue's own company thresholds, not known[0]'s", async () => {
+    const fake = makeFakeCtx({
+      thresholdsByCompany: {
+        [BIG]: { started: 1_000_000 },
+        [SMALL]: { started: 1 },
+      },
+    });
+    fake.putIssueFor("issue-big", BIG, "in_progress", INITIATED);
+    fake.putIssueFor("issue-small", SMALL, "in_progress", INITIATED);
+    for (const issueId of ["issue-big", "issue-small"]) {
+      fake.state.set(`issue:${issueId}:gate.stages`, {
+        initiated: { at: INITIATED, by: "system", thresholdMin: 0 },
+      });
+    }
+    // Big company first: the old known[0] bug would apply its huge threshold
+    // to the small company's issue too and hide its overdue trap.
+    fake.state.set("instance::gate.knownIssues", [
+      { issueId: "issue-big", companyId: BIG },
+      { issueId: "issue-small", companyId: SMALL },
+    ]);
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleJob();
+
+    expect(fake.trapsFor("issue-big").filter((t) => t.kind === "overdue")).toHaveLength(0);
+    const smallOverdue = fake.trapsFor("issue-small").filter((t) => t.kind === "overdue");
+    expect(smallOverdue).toHaveLength(1);
+    expect(smallOverdue[0]?.detail).toContain("stage started overdue");
+  });
+
+  it("heartbeat-row reconcile records each company's own executed thresholdMin", async () => {
+    const fake = makeFakeCtx({
+      thresholdsByCompany: {
+        [BIG]: { executed: 9999 },
+        [SMALL]: { executed: 7 },
+      },
+    });
+    fake.putIssueFor("issue-big", BIG, "in_progress", INITIATED);
+    fake.putIssueFor("issue-small", SMALL, "in_progress", INITIATED);
+    fake.setDbRows([
+      {
+        id: "run-big",
+        company_id: BIG,
+        agent_id: EXECUTOR,
+        status: "succeeded",
+        started_at: new Date("2026-12-20T09:00:00.000Z"),
+        finished_at: new Date("2026-12-20T09:10:00.000Z"),
+        context_snapshot: { issueId: "issue-big" },
+      },
+      {
+        id: "run-small",
+        company_id: SMALL,
+        agent_id: EXECUTOR,
+        status: "succeeded",
+        started_at: new Date("2026-12-20T09:00:00.000Z"),
+        finished_at: new Date("2026-12-20T09:10:00.000Z"),
+        context_snapshot: { issueId: "issue-small" },
+      },
+    ]);
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleJob();
+
+    expect((fake.stagesFor("issue-big").executed as { thresholdMin: number }).thresholdMin).toBe(9999);
+    expect((fake.stagesFor("issue-small").executed as { thresholdMin: number }).thresholdMin).toBe(7);
   });
 });

@@ -29,6 +29,23 @@ describe("trap log (SPEC-001 §3.4)", () => {
     expect(appended[0]?.issueId).toBe("issue-9");
   });
 
+  it("makeTrap carries eventAt separately from detection time at (TASK-012 P1)", () => {
+    const trap = makeTrap(
+      "closed_without_report",
+      "2026-12-21T10:00:00.000Z",
+      "no recorded",
+      undefined,
+      "issue-9",
+      "2026-12-20T11:00:00.000Z",
+    );
+    expect(trap.at).toBe("2026-12-21T10:00:00.000Z");
+    expect(trap.eventAt).toBe("2026-12-20T11:00:00.000Z");
+    expect(appendTrap([], trap)[0]?.eventAt).toBe("2026-12-20T11:00:00.000Z");
+    // eventAt does not affect the watchdog cursor filter, which reads at.
+    expect(trapsSince([trap], "2026-12-21T09:00:00.000Z")).toHaveLength(1);
+    expect(trapsSince([trap], "2026-12-21T11:00:00.000Z")).toHaveLength(0);
+  });
+
   it("trapsSince filters by timestamp", () => {
     const traps: Trap[] = [
       makeTrap("run_failed", "2026-12-20T09:00:00.000Z", "old"),

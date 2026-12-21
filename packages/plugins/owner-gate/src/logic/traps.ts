@@ -20,7 +20,10 @@ export type TrapKind = (typeof TRAP_KINDS)[number];
 
 export interface Trap {
   kind: TrapKind;
+  /** Detection time (when the trap was recorded); watchdog filters on this. */
   at: string;
+  /** Time of the underlying issue/run/doc event, when known (TASK-012 P1). */
+  eventAt?: string;
   runId?: string;
   issueId?: string;
   detail: string;
@@ -40,8 +43,10 @@ export function makeTrap(
   detail: string,
   runId?: string,
   issueId?: string,
+  eventAt?: string,
 ): Trap {
   const trap: Trap = { kind, at, detail: truncateDetail(detail) };
+  if (eventAt) trap.eventAt = eventAt;
   if (runId) trap.runId = runId;
   if (issueId) trap.issueId = issueId;
   return trap;

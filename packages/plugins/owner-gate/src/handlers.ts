@@ -312,12 +312,20 @@ export function createGateHandlers(ctx: GateCtx) {
     });
     if (result.stages !== stages) await setStages(issueId, result.stages);
     if (result.closedWithoutReport) {
-      // Trap time is detection time: watchdog's traps_since cursor only sees
-      // traps with at = now. Stage times above use the issue's updatedAt.
+      // Trap time is detection time (TASK-012 P1): watchdog's traps_since
+      // cursor only sees traps with at = now. The issue event time is kept
+      // separately in eventAt. Stage times above use the issue's updatedAt.
       await recordTrap(
         issueId,
         companyId,
-        makeTrap("closed_without_report", nowIso(), CLOSED_WITHOUT_REPORT_DETAIL, undefined, issueId),
+        makeTrap(
+          "closed_without_report",
+          nowIso(),
+          CLOSED_WITHOUT_REPORT_DETAIL,
+          undefined,
+          issueId,
+          info.updatedAt ?? undefined,
+        ),
       );
     }
     return { stages: result.stages, closed: true };
@@ -385,8 +393,9 @@ export function createGateHandlers(ctx: GateCtx) {
     if (!doc?.body) return null;
     const { data } = parseReport(doc.body);
     const violations = validateReport(data);
+    const docAt = toIso(doc.updatedAt as unknown);
     const meta: ReportMeta = {
-      at: toIso(doc.updatedAt as unknown) ?? at,
+      at: docAt ?? at,
       runId,
       completion: data?.completion ?? null,
       statusAfter: data?.status_after ?? null,
@@ -394,15 +403,29 @@ export function createGateHandlers(ctx: GateCtx) {
     };
     await ctx.state.set(issueState(issueId, REPORT_META_KEY), meta);
 
+    // TASK-012 P1: trap at = detection time; the doc's own updatedAt (which
+    // meta.at carries for run/report correlation) goes to eventAt.
+    const detectedAt = nowIso();
     if (violations.length > 0) {
       await recordTrap(
         issueId,
         companyId,
-        makeTrap("report_contract", meta.at, `report contract violations: ${violations.join(", ")}`, runId ?? undefined),
+        makeTrap(
+          "report_contract",
+          detectedAt,
+          `report contract violations: ${violations.join(", ")}`,
+          runId ?? undefined,
+          undefined,
+          docAt ?? undefined,
+        ),
       );
     }
     if (data?.escalate === "judge") {
-      await recordTrap(issueId, companyId, makeTrap("escalate_judge", meta.at, "report escalates to judge", runId ?? undefined));
+      await recordTrap(
+        issueId,
+        companyId,
+        makeTrap("escalate_judge", detectedAt, "report escalates to judge", runId ?? undefined, undefined, docAt ?? undefined),
+      );
     }
     return { data, violations };
   }
@@ -585,15 +608,17 @@ export function createGateHandlers(ctx: GateCtx) {
           const result = autoControllerStages(currentStages, status, at, config.thresholds);
           if (result.stages !== currentStages) await setStages(issueId, result.stages);
           if (result.closedWithoutReport) {
+            // TASK-012 P1: at = detection time; the event time goes to eventAt.
             await recordTrap(
               issueId,
               companyId,
               makeTrap(
                 "closed_without_report",
-                at,
+                nowIso(),
                 CLOSED_WITHOUT_REPORT_DETAIL,
                 undefined,
                 issueId,
+                at,
               ),
             );
           }
@@ -622,8 +647,9 @@ export function createGateHandlers(ctx: GateCtx) {
   async function handleJob(): Promise<void> {
     const at = nowIso();
     try {
-      const known = await getKnownIssues();
-      const config = await getConfig(known[0]?.companyId);
+      // TASK-012 P3: thresholds are per-company. getConfig caches per
+      // companyId, so each row/issue below loads its own company's config
+      // (never known[0]'s).
       // TASK-011: statuses fetched once per issue per reconcile pass.
       const statusCache: IssueStatusCache = new Map();
 
@@ -658,7 +684,9 @@ export function createGateHandlers(ctx: GateCtx) {
           continue;
         }
         const issueId = asString(snapshot.issueId);
-        const companyId = asString(raw.company_id) ?? known.find((k) => k.issueId === issueId)?.companyId;
+        const companyId =
+          asString(raw.company_id) ??
+          (issueId ? (await getKnownIssues()).find((k) => k.issueId === issueId)?.companyId : undefined);
         const runId = asString(raw.id);
         if (!issueId || !companyId || !runId) continue;
         await registerKnownIssue(issueId, companyId);
@@ -670,10 +698,16 @@ export function createGateHandlers(ctx: GateCtx) {
           finishedAt: toIso(raw.finished_at),
         };
         const stages = await getStages(issueId);
-        const result = reconcileRunRow(stages, row, at, config.thresholds);
+        const rowThresholds = (await getConfig(companyId)).thresholds;
+        const result = reconcileRunRow(stages, row, at, rowThresholds);
         if (result.stages !== stages) await setStages(issueId, result.stages);
         for (const trap of result.traps) {
-          await recordTrap(issueId, companyId, makeTrap(trap.kind, at, trap.detail, trap.runId));
+          // TASK-012 P1: at = detection (this job); the run's own time is eventAt.
+          await recordTrap(
+            issueId,
+            companyId,
+            makeTrap(trap.kind, at, trap.detail, trap.runId, undefined, row.finishedAt ?? row.startedAt ?? undefined),
+          );
         }
 
         const terminal = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
@@ -685,7 +719,14 @@ export function createGateHandlers(ctx: GateCtx) {
             await recordTrap(
               issueId,
               companyId,
-              makeTrap("no_report", at, `run ${runId} ended without a report update (reconcile)`, runId),
+              makeTrap(
+                "no_report",
+                at,
+                `run ${runId} ended without a report update (reconcile)`,
+                runId,
+                undefined,
+                row.finishedAt ?? row.startedAt ?? undefined,
+              ),
             );
           }
         }
@@ -693,8 +734,9 @@ export function createGateHandlers(ctx: GateCtx) {
 
       // Overdue sweep over known issues. Refresh the registry so issues first
       // seen via heartbeat rows above are swept too (TASK-011 closed check).
-      const thresholds: GateThresholds = config.thresholds;
+      // TASK-012 P3: thresholds of each entry's own company.
       for (const entry of await getKnownIssues()) {
+        const thresholds: GateThresholds = (await getConfig(entry.companyId)).thresholds;
         const stages = await getStages(entry.issueId);
         const meta = await getMeta(entry.issueId);
         const checked = await reconcileClosedIssue(
@@ -713,6 +755,9 @@ export function createGateHandlers(ctx: GateCtx) {
               "overdue",
               at,
               `stage ${item.stage} overdue by ${item.overdueMin} min (since ${item.sinceStage})`,
+              undefined,
+              undefined,
+              checked.stages[item.sinceStage]?.at,
             ),
             { comment: false },
           );
