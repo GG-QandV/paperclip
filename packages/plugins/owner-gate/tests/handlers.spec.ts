@@ -17,7 +17,7 @@ interface FakeDoc {
   updatedAt: string;
 }
 
-function makeFakeCtx() {
+function makeFakeCtx(options?: { stageTokenSha256?: string | null }) {
   const state = new Map<string, unknown>();
   const docs = new Map<string, FakeDoc>();
   const issues = new Map<string, { id: string; companyId: string; status: string }>();
@@ -43,7 +43,8 @@ function makeFakeCtx() {
       async get() {
         return {
           observerAgentIds: [OBSERVER],
-          stageTokenSha256: sha256Hex(FIXTURE_TOKEN),
+          stageTokenSha256:
+            options && "stageTokenSha256" in options ? options.stageTokenSha256 : sha256Hex(FIXTURE_TOKEN),
         };
       },
     },
@@ -262,6 +263,30 @@ describe("stage route authorization (SPEC-001 §3.5, D-08)", () => {
     expect(fake.stages().report_read).toBeUndefined();
   });
 
+  it("empty stageTokenSha256 + any presented token -> 403 (F2)", async () => {
+    const fake = makeFakeCtx({ stageTokenSha256: null });
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+
+    const res = await handlers.handleApiRequest(
+      stageRequest({ headers: { "x-gate-stage-token": FIXTURE_TOKEN } }),
+    );
+    expect(res.status).toBe(403);
+    expect(fake.stages().report_read).toBeUndefined();
+  });
+
+  it("repeated stage_auth_denied from same actor dedups to one trap (F3)", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleApiRequest(stageRequest({}));
+    await handlers.handleApiRequest(stageRequest({}));
+    await handlers.handleApiRequest(stageRequest({}));
+
+    expect(fake.traps().filter((t) => t.kind === "stage_auth_denied")).toHaveLength(1);
+  });
+
   it("observer agent -> 200 and stage recorded", async () => {
     const fake = makeFakeCtx();
     fake.putIssue();
@@ -339,6 +364,44 @@ describe("manifest route declarations (SPEC-001 §3.5)", () => {
   it("fixture token hash helper is stable", () => {
     expect(sha256Hex(FIXTURE_TOKEN)).toBe(createHash("sha256").update(FIXTURE_TOKEN, "utf8").digest("hex"));
     expect(GATE_LINE.startsWith("GATE:")).toBe(true);
+  });
+});
+
+describe("trap dedup across restarts (ACCEPT-004 F1/F4)", () => {
+  it("overdue dedups by (stage, sinceStage) despite growing minutes (F1)", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+    await handlers.handleEvent(
+      event("issue.created", "2026-12-20T09:00:00.000Z", {}),
+    );
+    fake.state.set("issue:issue-1:gate.stages", {
+      initiated: { at: "2026-12-20T09:00:00.000Z", by: "system", thresholdMin: 0 },
+      started: { at: "2026-12-20T09:00:00.000Z", by: EXECUTOR, thresholdMin: 30 },
+    });
+    fake.state.set("issue:issue-1:gate.traps", [
+      {
+        kind: "overdue",
+        at: "2026-12-20T11:10:00.000Z",
+        detail: "stage executed overdue by 5 min (since started)",
+      },
+    ]);
+
+    await handlers.handleJob();
+
+    expect(fake.traps().filter((t) => t.kind === "overdue")).toHaveLength(1);
+  });
+
+  it("new handler instance on same state does not resend comment (F4)", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers1 = createGateHandlers(fake.ctx);
+    await handlers1.handleEvent(event("issue.checked_out", "2026-12-20T10:00:00.000Z", {}));
+    expect(fake.comments).toHaveLength(1);
+
+    const handlers2 = createGateHandlers(fake.ctx);
+    await handlers2.handleEvent(event("issue.checked_out", "2026-12-20T10:05:00.000Z", {}));
+    expect(fake.comments).toHaveLength(1);
   });
 });
 

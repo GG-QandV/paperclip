@@ -69,7 +69,7 @@ const manifest: PaperclipPluginManifestV1 = {
         items: { type: "string" },
         title: "Observer agent IDs",
         description:
-          "Agent IDs allowed to call POST gate/stage and POST gate/task-hash (SPEC-001 §3.5). Empty = observer check disabled; stage token still applies.",
+          "Agent IDs allowed to call POST gate/stage and POST gate/task-hash (SPEC-001 §3.5). Empty = nobody is allowed via agent id, except the stage-token owner.",
         default: [],
       },
       stageTokenSha256: {

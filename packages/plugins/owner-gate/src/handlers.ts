@@ -7,7 +7,6 @@ import { parseGateConfig, type GateConfig } from "./logic/config.js";
 import {
   parseReport,
   validateReport,
-  REPORT_VIOLATIONS,
   type ReportData,
 } from "./logic/report.js";
 import {
@@ -62,6 +61,7 @@ const REPORT_META_KEY = "gate.reportMeta";
 const META_KEY = "gate.meta";
 const RUNS_KEY = "gate.runs";
 const KNOWN_ISSUES_KEY = "gate.knownIssues";
+const COMMENTED_KEY = "gate.commented";
 const MAX_KNOWN_ISSUES = 1000;
 const COMMENT_EXEMPT_KINDS = new Set<Trap["kind"]>(["overdue", "stage_auth_denied"]);
 
@@ -107,10 +107,14 @@ export interface GateApiResponse {
   body?: unknown;
 }
 
+/** Dedup key for an overdue trap detail, ignoring the growing minute count. */
+function overdueKey(detail: string): string {
+  const m = detail.match(/^stage (\S+) overdue by .*\(since (\S+)\)/);
+  return m ? `${m[1]}|${m[2]}` : detail;
+}
+
 export function createGateHandlers(ctx: GateCtx) {
   const configCache = new Map<string, GateConfig>();
-  // kind-per-run comment dedup (in-memory; traps state dedups across restarts)
-  const commented = new Map<string, Set<string>>();
 
   const nowIso = () => new Date().toISOString();
 
@@ -121,7 +125,10 @@ export function createGateHandlers(ctx: GateCtx) {
     let parsed: GateConfig;
     try {
       parsed = parseGateConfig(await ctx.config.get(companyId));
-    } catch {
+    } catch (err) {
+      ctx.logger.warn("owner-gate: failed to read config, using defaults", {
+        error: err instanceof Error ? err.message : String(err),
+      });
       parsed = parseGateConfig(null);
     }
     configCache.set(key, parsed);
@@ -188,9 +195,18 @@ export function createGateHandlers(ctx: GateCtx) {
     ) {
       return false;
     }
+    // Traps without a runId (stage_auth_denied, overdue, handoff_*, plugin_error)
+    // dedup on (kind, detail) so a flooding caller cannot evict real traps.
+    if (
+      !trap.runId &&
+      traps.some((t) => t.kind === trap.kind && !t.runId && t.detail === trap.detail)
+    ) {
+      return false;
+    }
+    // Overdue detail embeds a growing minute count; dedup on (stage, sinceStage).
     if (
       trap.kind === "overdue" &&
-      traps.some((t) => t.kind === "overdue" && t.detail === trap.detail)
+      traps.some((t) => t.kind === "overdue" && overdueKey(t.detail) === overdueKey(trap.detail))
     ) {
       return false;
     }
@@ -198,11 +214,19 @@ export function createGateHandlers(ctx: GateCtx) {
 
     const wantComment = options?.comment ?? !COMMENT_EXEMPT_KINDS.has(trap.kind);
     if (wantComment && companyId) {
-      const dedupKey = `${issueId}:${trap.runId ?? "-"}`;
-      const kinds = commented.get(dedupKey) ?? new Set<string>();
-      if (!kinds.has(trap.kind)) {
-        kinds.add(trap.kind);
-        commented.set(dedupKey, kinds);
+      // Comment-sent flags live in persisted state, not memory: a worker
+      // restart / new handler instance must not resend the same comment.
+      const dedupKey = `${trap.runId ?? "-"}:${trap.kind}`;
+      const commentedRaw = asRecord(await ctx.state.get(issueState(issueId, COMMENTED_KEY)));
+      const sent = Array.isArray(commentedRaw[dedupKey])
+        ? new Set<string>(commentedRaw[dedupKey] as string[])
+        : new Set<string>();
+      if (!sent.has(dedupKey)) {
+        sent.add(dedupKey);
+        await ctx.state.set(issueState(issueId, COMMENTED_KEY), {
+          ...commentedRaw,
+          [dedupKey]: [...sent],
+        });
         try {
           await ctx.issues.createComment(
             issueId,
@@ -313,7 +337,6 @@ export function createGateHandlers(ctx: GateCtx) {
     if (data?.escalate === "judge") {
       await recordTrap(issueId, companyId, makeTrap("escalate_judge", meta.at, "report escalates to judge", runId ?? undefined));
     }
-    void REPORT_VIOLATIONS;
     return { data, violations };
   }
 
@@ -506,7 +529,7 @@ export function createGateHandlers(ctx: GateCtx) {
           `SELECT id, company_id, agent_id, status, started_at, finished_at, context_snapshot
              FROM heartbeat_runs
             WHERE started_at >= now() - interval '24 hours'
-            ORDER BY started_at ASC
+            ORDER BY started_at DESC
             LIMIT 500`,
         )) as Array<Record<string, unknown>>;
       } catch (err) {
@@ -516,11 +539,20 @@ export function createGateHandlers(ctx: GateCtx) {
       }
 
       for (const raw of rows) {
-        const snapshotRaw = raw.context_snapshot;
-        const snapshot =
-          typeof snapshotRaw === "string"
-            ? (JSON.parse(snapshotRaw || "{}") as Record<string, unknown>)
-            : asRecord(snapshotRaw);
+        let snapshot: Record<string, unknown>;
+        try {
+          const snapshotRaw = raw.context_snapshot;
+          snapshot =
+            typeof snapshotRaw === "string"
+              ? (JSON.parse(snapshotRaw || "{}") as Record<string, unknown>)
+              : asRecord(snapshotRaw);
+        } catch (err) {
+          ctx.logger.warn("owner-gate: skipping run row with unparsable context_snapshot", {
+            runId: String(raw.id ?? ""),
+            error: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
         const issueId = asString(snapshot.issueId);
         const companyId = asString(raw.company_id) ?? known.find((k) => k.issueId === issueId)?.companyId;
         const runId = asString(raw.id);
@@ -589,8 +621,11 @@ export function createGateHandlers(ctx: GateCtx) {
     try {
       const issues = await ctx.issues.list({ companyId, limit: 200, offset: 0 });
       for (const issue of issues) ids.add(issue.id);
-    } catch {
-      // fall through to known-issues registry
+    } catch (err) {
+      ctx.logger.warn("owner-gate: issue list failed, falling back to known-issues registry", {
+        companyId,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
     const known = await getKnownIssues();
     for (const k of known) if (k.companyId === companyId) ids.add(k.issueId);
@@ -649,7 +684,11 @@ export function createGateHandlers(ctx: GateCtx) {
             await recordTrap(
               issueId,
               companyId,
-              makeTrap("stage_auth_denied", at, `stage route denied: ${verdict.reason}`),
+              makeTrap(
+                "stage_auth_denied",
+                at,
+                `stage route denied for actor ${input.actor.agentId ?? input.actor.actorId}: ${verdict.reason}`,
+              ),
               { comment: false },
             );
             return { status: 403, body: { error: "stage_auth_denied" } };
