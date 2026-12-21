@@ -20,7 +20,8 @@ interface FakeDoc {
 function makeFakeCtx(options?: { stageTokenSha256?: string | null }) {
   const state = new Map<string, unknown>();
   const docs = new Map<string, FakeDoc>();
-  const issues = new Map<string, { id: string; companyId: string; status: string }>();
+  const issues = new Map<string, { id: string; companyId: string; status: string; updatedAt?: string }>();
+  let issueGetCount = 0;
   const comments: Array<{ issueId: string; body: string; companyId: string }> = [];
   let dbRows: Array<Record<string, unknown>> = [];
 
@@ -56,6 +57,7 @@ function makeFakeCtx(options?: { stageTokenSha256?: string | null }) {
     },
     issues: {
       async get(issueId: string) {
+        issueGetCount++;
         return issues.get(issueId) ?? null;
       },
       async list(input: { companyId: string }) {
@@ -100,8 +102,11 @@ function makeFakeCtx(options?: { stageTokenSha256?: string | null }) {
     setDbRows(rows: Array<Record<string, unknown>>) {
       dbRows = rows;
     },
-    putIssue(status = "in_progress") {
-      issues.set(ISSUE, { id: ISSUE, companyId: COMPANY, status });
+    putIssue(status = "in_progress", updatedAt?: string) {
+      issues.set(ISSUE, { id: ISSUE, companyId: COMPANY, status, updatedAt });
+    },
+    issueGetCount() {
+      return issueGetCount;
     },
     putTask(body: string) {
       docs.set(`${ISSUE}:task`, { body, updatedAt: "2026-12-20T09:00:00.000Z" });
@@ -571,5 +576,107 @@ describe("reconcile job (SPEC-001 §3.1 P3)", () => {
 
     expect(fake.stages().executed).toBeTruthy();
     expect(fake.traps().map((t) => t.kind)).toContain("run_interrupted");
+  });
+});
+
+describe("closed issues are never overdue (TASK-011)", () => {
+  const UPDATED_AT = "2026-12-20T11:00:00.000Z";
+
+  function overdueRequest(): GateApiRequestInput {
+    return {
+      routeKey: "overdue",
+      method: "GET",
+      path: "/overdue",
+      params: {},
+      query: { companyId: COMPANY },
+      body: {},
+      actor: { actorType: "agent", actorId: OBSERVER, agentId: OBSERVER },
+      companyId: COMPANY,
+      headers: {},
+    };
+  }
+
+  it("done with overdue report_read -> absent from GET overdue, stages auto:reconcile:done at updatedAt", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("done", UPDATED_AT);
+    fake.state.set("issue:issue-1:gate.stages", {
+      executed: { at: "2026-12-20T08:00:00.000Z", by: EXECUTOR, thresholdMin: 120 },
+      recorded: { at: "2026-12-20T08:30:00.000Z", by: EXECUTOR, thresholdMin: 15 },
+    });
+    const handlers = createGateHandlers(fake.ctx);
+
+    const res = await handlers.handleApiRequest(overdueRequest());
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([]);
+    for (const stage of ["report_read", "decided", "closed"] as const) {
+      const rec = fake.stages()[stage] as { at: string; by: string } | undefined;
+      expect(rec?.by, stage).toBe("auto:reconcile:done");
+      expect(rec?.at, stage).toBe(UPDATED_AT);
+    }
+    expect(fake.traps().filter((t) => t.kind === "closed_without_report")).toHaveLength(0);
+  });
+
+  it("in_review -> report_read overdue remains (negative control for the closed check)", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("in_review", UPDATED_AT);
+    fake.state.set("issue:issue-1:gate.stages", {
+      executed: { at: "2026-12-20T08:00:00.000Z", by: EXECUTOR, thresholdMin: 120 },
+      recorded: { at: "2026-12-20T08:30:00.000Z", by: EXECUTOR, thresholdMin: 15 },
+    });
+    const handlers = createGateHandlers(fake.ctx);
+
+    const res = await handlers.handleApiRequest(overdueRequest());
+
+    expect(res.status).toBe(200);
+    const body = res.body as Array<{ issueId: string; stage: string }>;
+    expect(body).toHaveLength(1);
+    expect(body[0]?.issueId).toBe(ISSUE);
+    expect(body[0]?.stage).toBe("report_read");
+    expect(fake.stages().report_read).toBeUndefined();
+  });
+
+  it("done without recorded -> closed_without_report exactly once across two reconcile passes, no overdue traps", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("done", UPDATED_AT);
+    const handlers = createGateHandlers(fake.ctx);
+    await handlers.handleEvent(event("issue.created", "2026-12-20T09:00:00.000Z", {}));
+    fake.state.set("issue:issue-1:gate.stages", {
+      initiated: { at: "2026-12-20T09:00:00.000Z", by: "system", thresholdMin: 0 },
+      started: { at: "2026-12-20T09:05:00.000Z", by: EXECUTOR, thresholdMin: 30 },
+      executed: { at: "2026-12-20T09:30:00.000Z", by: EXECUTOR, thresholdMin: 120 },
+    });
+
+    await handlers.handleJob();
+    await handlers.handleJob();
+
+    const traps = fake.traps().filter((t) => t.kind === "closed_without_report");
+    expect(traps).toHaveLength(1);
+    expect((traps[0] as { issueId?: string }).issueId).toBe(ISSUE);
+    // Trap at = detection time (watchdog cursor), not the issue updatedAt;
+    // stage times below keep updatedAt.
+    expect((traps[0] as { at: string }).at > UPDATED_AT).toBe(true);
+    expect(fake.traps().filter((t) => t.kind === "overdue")).toHaveLength(0);
+    expect((fake.stages().report_read as { by: string }).by).toBe("auto:reconcile:done");
+    expect((fake.stages().report_read as { at: string }).at).toBe(UPDATED_AT);
+  });
+
+  it("status cache: duplicate known entries cause one issues.get per reconcile pass", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("done", UPDATED_AT);
+    fake.state.set("issue:issue-1:gate.stages", {
+      recorded: { at: "2026-12-20T08:30:00.000Z", by: EXECUTOR, thresholdMin: 15 },
+    });
+    fake.state.set("instance::gate.knownIssues", [
+      { issueId: ISSUE, companyId: COMPANY },
+      { issueId: ISSUE, companyId: COMPANY },
+    ]);
+    const handlers = createGateHandlers(fake.ctx);
+
+    const before = fake.issueGetCount();
+    await handlers.handleJob();
+
+    expect(fake.issueGetCount() - before).toBe(1);
+    expect(fake.traps().filter((t) => t.kind === "closed_without_report")).toHaveLength(0);
   });
 });

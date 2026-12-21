@@ -105,11 +105,12 @@ export function autoControllerStages(
   status: string | null | undefined,
   at: string,
   thresholds: GateThresholds = DEFAULT_THRESHOLDS,
+  options?: { byPrefix?: string },
 ): AutoControllerResult {
   if (status !== "done" && status !== "cancelled") {
     return { stages, closedWithoutReport: false };
   }
-  const by = `auto:status:${status}`;
+  const by = `${options?.byPrefix ?? "auto:status"}:${status}`;
   let next = stages;
   for (const stage of CONTROLLER_STAGES) {
     next = applyStage(next, stage, at, by, stageThreshold(stage, thresholds));

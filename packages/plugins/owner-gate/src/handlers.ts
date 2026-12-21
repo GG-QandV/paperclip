@@ -65,6 +65,10 @@ const KNOWN_ISSUES_KEY = "gate.knownIssues";
 const COMMENTED_KEY = "gate.commented";
 const MAX_KNOWN_ISSUES = 1000;
 const COMMENT_EXEMPT_KINDS = new Set<Trap["kind"]>(["overdue", "stage_auth_denied"]);
+const CLOSED_WITHOUT_REPORT_DETAIL = "issue reached done without a recorded report stage";
+
+/** Per-pass cache of issue status/updatedAt (TASK-011): one ctx.issues.get per issue per pass. */
+type IssueStatusCache = Map<string, Promise<{ status: string | null; updatedAt: string | null }>>;
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value)
@@ -258,6 +262,65 @@ export function createGateHandlers(ctx: GateCtx) {
     const stages = await getStages(issueId);
     const next = applyStage(stages, stage, at, by, stageThreshold(stage, config.thresholds));
     if (next !== stages) await setStages(issueId, next);
+  }
+
+  async function cachedIssueStatus(
+    issueId: string,
+    companyId: string,
+    cache?: IssueStatusCache,
+  ): Promise<{ status: string | null; updatedAt: string | null }> {
+    const load = async () => {
+      try {
+        const issue = await ctx.issues.get(issueId, companyId);
+        return {
+          status: issue?.status ?? null,
+          updatedAt: issue ? toIso(issue.updatedAt as unknown) : null,
+        };
+      } catch {
+        return { status: null, updatedAt: null };
+      }
+    };
+    if (!cache) return load();
+    let pending = cache.get(issueId);
+    if (!pending) {
+      pending = load();
+      cache.set(issueId, pending);
+    }
+    return pending;
+  }
+
+  /**
+   * TASK-011: a done/cancelled issue is never overdue (executor or controller
+   * stages). Backfills missing controller stages with by=auto:reconcile:<status>
+   * at the issue's updatedAt, and raises closed_without_report once (recordTrap
+   * dedup on kind+detail) when done without a recorded stage.
+   */
+  async function reconcileClosedIssue(
+    issueId: string,
+    companyId: string,
+    stages: StageMap,
+    thresholds: GateThresholds,
+    cache?: IssueStatusCache,
+  ): Promise<{ stages: StageMap; closed: boolean }> {
+    const info = await cachedIssueStatus(issueId, companyId, cache);
+    if (info.status !== "done" && info.status !== "cancelled") {
+      return { stages, closed: false };
+    }
+    const at = info.updatedAt ?? nowIso();
+    const result = autoControllerStages(stages, info.status, at, thresholds, {
+      byPrefix: "auto:reconcile",
+    });
+    if (result.stages !== stages) await setStages(issueId, result.stages);
+    if (result.closedWithoutReport) {
+      // Trap time is detection time: watchdog's traps_since cursor only sees
+      // traps with at = now. Stage times above use the issue's updatedAt.
+      await recordTrap(
+        issueId,
+        companyId,
+        makeTrap("closed_without_report", nowIso(), CLOSED_WITHOUT_REPORT_DETAIL, undefined, issueId),
+      );
+    }
+    return { stages: result.stages, closed: true };
   }
 
   async function fetchTaskDocBody(issueId: string, companyId: string): Promise<string | null> {
@@ -528,7 +591,7 @@ export function createGateHandlers(ctx: GateCtx) {
               makeTrap(
                 "closed_without_report",
                 at,
-                "issue reached done without a recorded report stage",
+                CLOSED_WITHOUT_REPORT_DETAIL,
                 undefined,
                 issueId,
               ),
@@ -561,6 +624,8 @@ export function createGateHandlers(ctx: GateCtx) {
     try {
       const known = await getKnownIssues();
       const config = await getConfig(known[0]?.companyId);
+      // TASK-011: statuses fetched once per issue per reconcile pass.
+      const statusCache: IssueStatusCache = new Map();
 
       let rows: Array<Record<string, unknown>> = [];
       try {
@@ -626,12 +691,21 @@ export function createGateHandlers(ctx: GateCtx) {
         }
       }
 
-      // Overdue sweep over known issues.
+      // Overdue sweep over known issues. Refresh the registry so issues first
+      // seen via heartbeat rows above are swept too (TASK-011 closed check).
       const thresholds: GateThresholds = config.thresholds;
-      for (const entry of known) {
+      for (const entry of await getKnownIssues()) {
         const stages = await getStages(entry.issueId);
         const meta = await getMeta(entry.issueId);
-        for (const item of overdue(stages, new Date(), thresholds, meta.taskThresholdMin)) {
+        const checked = await reconcileClosedIssue(
+          entry.issueId,
+          entry.companyId,
+          stages,
+          thresholds,
+          statusCache,
+        );
+        if (checked.closed) continue;
+        for (const item of overdue(checked.stages, new Date(), thresholds, meta.taskThresholdMin)) {
           await recordTrap(
             entry.issueId,
             entry.companyId,
@@ -680,10 +754,19 @@ export function createGateHandlers(ctx: GateCtx) {
           if (!companyId) return { status: 400, body: { error: "Unable to resolve company" } };
           const config = await getConfig(companyId);
           const body: Array<{ issueId: string; stage: GateStage; overdueMin: number; owner: string }> = [];
+          const statusCache: IssueStatusCache = new Map();
           for (const issueId of await companyIssueIds(companyId)) {
             const stages = await getStages(issueId);
             const meta = await getMeta(issueId);
-            for (const item of overdue(stages, new Date(), config.thresholds, meta.taskThresholdMin)) {
+            const checked = await reconcileClosedIssue(
+              issueId,
+              companyId,
+              stages,
+              config.thresholds,
+              statusCache,
+            );
+            if (checked.closed) continue;
+            for (const item of overdue(checked.stages, new Date(), config.thresholds, meta.taskThresholdMin)) {
               body.push({ issueId, stage: item.stage, overdueMin: item.overdueMin, owner: item.owner });
             }
           }
