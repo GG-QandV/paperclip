@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyStage,
+  autoControllerStages,
   overdue,
   reconcileRunRow,
   stageForEvent,
@@ -31,6 +32,42 @@ describe("stage transitions", () => {
     const again = applyStage(stages, "started", at(5), "b", 30);
     expect(again).toBe(stages);
     expect(again.started?.at).toBe(at(0));
+  });
+});
+
+describe("auto controller stages by terminal status (TASK-010)", () => {
+  it("done closes report_read/decided/closed with auto:status:done", () => {
+    const { stages, closedWithoutReport } = autoControllerStages({}, "done", at(60));
+    expect(stages.report_read?.by).toBe("auto:status:done");
+    expect(stages.decided?.by).toBe("auto:status:done");
+    expect(stages.closed?.by).toBe("auto:status:done");
+    expect(stages.closed?.at).toBe(at(60));
+    expect(closedWithoutReport).toBe(true); // no recorded stage
+  });
+
+  it("in_review is a no-op (status filter)", () => {
+    const before: StageMap = { recorded: { at: at(0), by: "executor", thresholdMin: 15 } };
+    const { stages, closedWithoutReport } = autoControllerStages(before, "in_review", at(60));
+    expect(stages).toBe(before);
+    expect(closedWithoutReport).toBe(false);
+  });
+
+  it("cancelled closes stages but never flags closedWithoutReport", () => {
+    const { stages, closedWithoutReport } = autoControllerStages({}, "cancelled", at(60));
+    expect(stages.closed?.by).toBe("auto:status:cancelled");
+    expect(closedWithoutReport).toBe(false);
+  });
+
+  it("done with recorded -> no closedWithoutReport; existing manual stage wins", () => {
+    const before: StageMap = {
+      recorded: { at: at(0), by: "executor", thresholdMin: 15 },
+      report_read: { at: at(10), by: "controller", thresholdMin: 60 },
+    };
+    const { stages, closedWithoutReport } = autoControllerStages(before, "done", at(60));
+    expect(closedWithoutReport).toBe(false);
+    expect(stages.report_read?.by).toBe("controller");
+    expect(stages.report_read?.at).toBe(at(10));
+    expect(stages.closed?.by).toBe("auto:status:done");
   });
 });
 

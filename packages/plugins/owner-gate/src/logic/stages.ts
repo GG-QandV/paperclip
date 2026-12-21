@@ -84,6 +84,42 @@ export function stageForEvent(eventType: string): GateStage | null {
   return EVENT_STAGE[eventType] ?? null;
 }
 
+// ---------------------------------------------------------------------------
+// Auto controller stages (TASK-010): reaching a terminal issue status implies
+// the controller read the report, decided and closed. Manual POST records
+// already present win (applyStage is first-write-wins).
+// ---------------------------------------------------------------------------
+
+export const CONTROLLER_STAGES: GateStage[] = ["report_read", "decided", "closed"];
+
+export const AUTO_CLOSE_STATUSES = ["done", "cancelled"] as const;
+
+export interface AutoControllerResult {
+  stages: StageMap;
+  /** True when status became `done` without a `recorded` stage (no report). */
+  closedWithoutReport: boolean;
+}
+
+export function autoControllerStages(
+  stages: StageMap,
+  status: string | null | undefined,
+  at: string,
+  thresholds: GateThresholds = DEFAULT_THRESHOLDS,
+): AutoControllerResult {
+  if (status !== "done" && status !== "cancelled") {
+    return { stages, closedWithoutReport: false };
+  }
+  const by = `auto:status:${status}`;
+  let next = stages;
+  for (const stage of CONTROLLER_STAGES) {
+    next = applyStage(next, stage, at, by, stageThreshold(stage, thresholds));
+  }
+  return {
+    stages: next,
+    closedWithoutReport: status === "done" && !stages.recorded,
+  };
+}
+
 export interface OverdueEntry {
   stage: GateStage;
   overdueMin: number;

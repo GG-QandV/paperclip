@@ -11,6 +11,7 @@ import {
 } from "./logic/report.js";
 import {
   applyStage,
+  autoControllerStages,
   isGateStage,
   overdue,
   reconcileRunRow,
@@ -187,6 +188,9 @@ export function createGateHandlers(ctx: GateCtx) {
     trap: Trap,
     options?: { comment?: boolean },
   ): Promise<boolean> {
+    // Every persisted trap carries its issueId (TASK-010).
+    const trapWithIssue: Trap = { ...trap, issueId: trap.issueId ?? issueId };
+    trap = trapWithIssue;
     const traps = await getTraps(issueId);
     // Idempotent per (kind, runId): repeated events/jobs must not duplicate.
     if (
@@ -498,6 +502,41 @@ export function createGateHandlers(ctx: GateCtx) {
           return;
         }
 
+        case "issue.updated": {
+          // TASK-010: terminal status (done/cancelled) implies the controller
+          // stages; in_review means we still wait for the controller.
+          issueId = asString(event.entityId) ?? asString(payload.issueId);
+          if (!issueId) return;
+          await registerKnownIssue(issueId, companyId);
+          const changes = asRecord(payload.changes);
+          const statusChange = asRecord(changes.status);
+          let status =
+            asString(payload.status) ?? asString(statusChange.to) ?? asString(statusChange.status);
+          if (!status) {
+            // Payload without status fields: fall back to the issue lookup.
+            const issue = await ctx.issues.get(issueId, companyId).catch(() => null);
+            status = issue?.status ?? null;
+          }
+          const config = await getConfig(companyId);
+          const currentStages = await getStages(issueId);
+          const result = autoControllerStages(currentStages, status, at, config.thresholds);
+          if (result.stages !== currentStages) await setStages(issueId, result.stages);
+          if (result.closedWithoutReport) {
+            await recordTrap(
+              issueId,
+              companyId,
+              makeTrap(
+                "closed_without_report",
+                at,
+                "issue reached done without a recorded report stage",
+                undefined,
+                issueId,
+              ),
+            );
+          }
+          return;
+        }
+
         default: {
           const stage = stageForEvent(event.eventType);
           if (stage && event.entityId) {
@@ -658,7 +697,13 @@ export function createGateHandlers(ctx: GateCtx) {
           const since = Array.isArray(sinceRaw) ? sinceRaw[0] : sinceRaw;
           const all: Trap[] = [];
           for (const issueId of await companyIssueIds(companyId)) {
-            all.push(...(await getTraps(issueId)));
+            // Backfill issueId on traps recorded before TASK-010.
+            all.push(
+              ...(await getTraps(issueId)).map((t) => ({
+                ...t,
+                issueId: t.issueId ?? issueId,
+              })),
+            );
           }
           all.sort((a, b) => a.at.localeCompare(b.at));
           return { status: 200, body: trapsSince(all, since ?? null) };

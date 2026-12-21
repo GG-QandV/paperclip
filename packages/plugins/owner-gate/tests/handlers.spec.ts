@@ -405,6 +405,152 @@ describe("trap dedup across restarts (ACCEPT-004 F1/F4)", () => {
   });
 });
 
+describe("auto controller stages on issue.updated (TASK-010)", () => {
+  const DONE_AT = "2026-12-20T12:00:00.000Z";
+
+  it("done -> report_read/decided/closed with by=auto:status:done", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("done");
+    // recorded present so no closed_without_report trap interferes
+    fake.state.set("issue:issue-1:gate.stages", {
+      recorded: { at: "2026-12-20T11:00:00.000Z", by: EXECUTOR, thresholdMin: 15 },
+    });
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleEvent(event("issue.updated", DONE_AT, { status: "done" }));
+
+    for (const stage of ["report_read", "decided", "closed"] as const) {
+      const rec = fake.stages()[stage] as { at: string; by: string } | undefined;
+      expect(rec?.by, stage).toBe("auto:status:done");
+      expect(rec?.at, stage).toBe(DONE_AT);
+    }
+    expect(fake.traps().filter((t) => t.kind === "closed_without_report")).toHaveLength(0);
+  });
+
+  it("in_review -> no controller stages (negative control for the status filter)", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("in_review");
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleEvent(event("issue.updated", DONE_AT, { status: "in_review" }));
+
+    expect(fake.stages().report_read).toBeUndefined();
+    expect(fake.stages().decided).toBeUndefined();
+    expect(fake.stages().closed).toBeUndefined();
+  });
+
+  it("cancelled -> three stages by=auto:status:cancelled, no closed_without_report", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("cancelled");
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleEvent(event("issue.updated", DONE_AT, { status: "cancelled" }));
+
+    for (const stage of ["report_read", "decided", "closed"] as const) {
+      expect((fake.stages()[stage] as { by: string }).by).toBe("auto:status:cancelled");
+    }
+    expect(fake.traps().filter((t) => t.kind === "closed_without_report")).toHaveLength(0);
+  });
+
+  it("status via changes.status.to only (no direct status field) -> stages set", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("todo");
+    fake.state.set("issue:issue-1:gate.stages", {
+      recorded: { at: "2026-12-20T11:00:00.000Z", by: EXECUTOR, thresholdMin: 15 },
+    });
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleEvent(
+      event("issue.updated", DONE_AT, { changes: { status: { from: "in_progress", to: "done" } } }),
+    );
+
+    expect((fake.stages().report_read as { by: string }).by).toBe("auto:status:done");
+  });
+
+  it("manual report_read before done is not overwritten (first write wins)", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("done");
+    fake.state.set("issue:issue-1:gate.stages", {
+      recorded: { at: "2026-12-20T11:00:00.000Z", by: EXECUTOR, thresholdMin: 15 },
+    });
+    const handlers = createGateHandlers(fake.ctx);
+
+    const res = await handlers.handleApiRequest(
+      stageRequest({
+        actor: { actorType: "agent", actorId: OBSERVER, agentId: OBSERVER },
+        body: {
+          issueId: ISSUE,
+          companyId: COMPANY,
+          stage: "report_read",
+          by: "controller",
+          at: "2026-12-20T11:30:00.000Z",
+        },
+      }),
+    );
+    expect(res.status).toBe(200);
+
+    await handlers.handleEvent(event("issue.updated", DONE_AT, { status: "done" }));
+
+    const rec = fake.stages().report_read as { at: string; by: string };
+    expect(rec.by).toBe("controller");
+    expect(rec.at).toBe("2026-12-20T11:30:00.000Z");
+    expect((fake.stages().closed as { by: string }).by).toBe("auto:status:done");
+  });
+
+  it("done without recorded -> closed_without_report exactly once across two events, with issueId", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("done");
+    const handlers = createGateHandlers(fake.ctx);
+
+    await handlers.handleEvent(event("issue.updated", DONE_AT, { status: "done" }));
+    await handlers.handleEvent(event("issue.updated", "2026-12-20T12:05:00.000Z", { status: "done" }));
+
+    const traps = fake.traps().filter((t) => t.kind === "closed_without_report");
+    expect(traps).toHaveLength(1);
+    expect((traps[0] as { issueId?: string }).issueId).toBe(ISSUE);
+    // controller stages still closed despite missing report
+    expect((fake.stages().closed as { by: string }).by).toBe("auto:status:done");
+  });
+
+  it("every trap carries issueId and GET traps exposes it", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+    await handlers.handleEvent(
+      event("agent.run.started", "2026-12-20T10:00:00.000Z", { runId: "run-x", issueId: ISSUE, agentId: EXECUTOR }),
+    );
+    await handlers.handleEvent(
+      event("agent.run.finished", "2026-12-20T10:30:00.000Z", {
+        runId: "run-x",
+        issueId: ISSUE,
+        agentId: EXECUTOR,
+        status: "succeeded",
+        startedAt: "2026-12-20T10:00:00.000Z",
+      }),
+    );
+    expect(fake.traps().length).toBeGreaterThan(0);
+    for (const t of fake.traps()) {
+      expect((t as { issueId?: string }).issueId).toBe(ISSUE);
+    }
+
+    const res = await handlers.handleApiRequest({
+      routeKey: "traps",
+      method: "GET",
+      path: "/traps",
+      params: {},
+      query: { companyId: COMPANY },
+      body: {},
+      actor: { actorType: "agent", actorId: OBSERVER, agentId: OBSERVER },
+      companyId: COMPANY,
+      headers: {},
+    });
+    expect(res.status).toBe(200);
+    const body = res.body as Array<{ issueId?: string }>;
+    expect(body.length).toBeGreaterThan(0);
+    for (const t of body) expect(t.issueId).toBe(ISSUE);
+  });
+});
+
 describe("reconcile job (SPEC-001 §3.1 P3)", () => {
   it("interrupted run row -> executed stage + run_interrupted trap", async () => {
     const fake = makeFakeCtx();

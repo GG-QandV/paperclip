@@ -9,6 +9,7 @@ const plugin = definePlugin({
     const h = handlers;
 
     ctx.events.on("issue.created", (event) => h.handleEvent(event));
+    ctx.events.on("issue.updated", (event) => h.handleEvent(event));
     ctx.events.on("issue.checked_out", (event) => h.handleEvent(event));
     ctx.events.on("issue.document.created", (event) => h.handleEvent(event));
     ctx.events.on("issue.document.updated", (event) => h.handleEvent(event));

@@ -21,6 +21,14 @@ describe("trap log (SPEC-001 §3.4)", () => {
     expect(appended[0]?.detail.length).toBeLessThanOrEqual(500);
   });
 
+  it("makeTrap carries issueId and closed_without_report is a known kind (TASK-010)", () => {
+    const trap = makeTrap("closed_without_report", AT, "no recorded", undefined, "issue-9");
+    expect(trap.issueId).toBe("issue-9");
+    expect(trap.runId).toBeUndefined();
+    const appended = appendTrap([], trap);
+    expect(appended[0]?.issueId).toBe("issue-9");
+  });
+
   it("trapsSince filters by timestamp", () => {
     const traps: Trap[] = [
       makeTrap("run_failed", "2026-12-20T09:00:00.000Z", "old"),

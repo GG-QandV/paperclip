@@ -13,6 +13,7 @@ export const TRAP_KINDS = [
   "report_without_disposition",
   "plugin_error",
   "stage_auth_denied",
+  "closed_without_report",
 ] as const;
 
 export type TrapKind = (typeof TRAP_KINDS)[number];
@@ -21,6 +22,7 @@ export interface Trap {
   kind: TrapKind;
   at: string;
   runId?: string;
+  issueId?: string;
   detail: string;
 }
 
@@ -32,9 +34,16 @@ export function truncateDetail(detail: string): string {
   return `${detail.slice(0, MAX_DETAIL_CHARS - 1)}…`;
 }
 
-export function makeTrap(kind: TrapKind, at: string, detail: string, runId?: string): Trap {
+export function makeTrap(
+  kind: TrapKind,
+  at: string,
+  detail: string,
+  runId?: string,
+  issueId?: string,
+): Trap {
   const trap: Trap = { kind, at, detail: truncateDetail(detail) };
   if (runId) trap.runId = runId;
+  if (issueId) trap.issueId = issueId;
   return trap;
 }
 
