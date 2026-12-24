@@ -226,7 +226,8 @@ export function validateReport(data: ReportData | null): ReportViolation[] {
     }
   }
 
-  if (tier != null && tier !== 100 && data.blockers.length === 0) {
+  // 95 means "only minor open questions, nothing blocked": no blocker required.
+  if (tier != null && tier !== 100 && tier !== 95 && data.blockers.length === 0) {
     violations.push(REPORT_VIOLATIONS.missingBlockers);
   }
 

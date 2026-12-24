@@ -33,7 +33,7 @@ describe("return for rework starts a new supervision cycle", () => {
 
   it("leaves the stages alone when nothing was returned", () => {
     const fresh: StageMap = { initiated: rec(T("08:00")) };
-    expect(beginReturnCycle(fresh, "todo", "backlog", T("10:00"))).toBe(fresh);
+    expect(beginReturnCycle(fresh, "todo", null, T("10:00"))).toBe(fresh);
     expect(beginReturnCycle(reviewed, null, null, T("10:00"))).toBe(reviewed);
     expect(beginReturnCycle(reviewed, "todo", "todo", T("10:00"))).toBe(reviewed);
     expect(beginReturnCycle(reviewed, "in_review", "in_progress", T("10:00"))).toBe(reviewed);

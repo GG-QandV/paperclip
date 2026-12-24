@@ -303,6 +303,20 @@ export function createGateHandlers(ctx: GateCtx) {
   }
 
   /**
+   * Plugin events can be lost, so before saying "no report" look at the document
+   * itself. A report written in this cycle counts as the `recorded` stage.
+   */
+  async function syncReport(issueId: string, companyId: string): Promise<void> {
+    const doc = await ctx.issues.documents.get(issueId, "report", companyId);
+    const docAt = doc?.body ? toIso(doc.updatedAt as unknown) : null;
+    if (!docAt) return;
+    await processReportDoc(issueId, companyId, docAt, null);
+    const start = (await getStages(issueId)).initiated;
+    if (start?.by === RETURN_BY && Date.parse(docAt) < Date.parse(start.at)) return;
+    await applyStageToIssue(issueId, companyId, "recorded", docAt, "reconcile");
+  }
+
+  /**
    * TASK-011: a done/cancelled issue is never overdue (executor or controller
    * stages). Backfills missing controller stages with by=auto:reconcile:<status>
    * at the issue's updatedAt, and raises closed_without_report once (recordTrap
@@ -320,7 +334,12 @@ export function createGateHandlers(ctx: GateCtx) {
       return { stages, closed: false };
     }
     const at = info.updatedAt ?? nowIso();
-    const result = autoControllerStages(stages, info.status, at, thresholds, {
+    let current = stages;
+    if (info.status === "done" && !current.recorded) {
+      await syncReport(issueId, companyId);
+      current = await getStages(issueId);
+    }
+    const result = autoControllerStages(current, info.status, at, thresholds, {
       byPrefix: "auto:reconcile",
     });
     if (result.stages !== stages) await setStages(issueId, result.stages);
@@ -620,6 +639,9 @@ export function createGateHandlers(ctx: GateCtx) {
             status = issue?.status ?? null;
           }
           const config = await getConfig(companyId);
+          if (status === "done" && !(await getStages(issueId)).recorded) {
+            await syncReport(issueId, companyId);
+          }
           const storedStages = await getStages(issueId);
           // Only an explicit status change is a return; a comment on a todo
           // issue also arrives as issue.updated.
@@ -758,9 +780,15 @@ export function createGateHandlers(ctx: GateCtx) {
 
       const terminal = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
       if (terminal.has(row.status) && row.startedAt) {
-        const metaRaw = await ctx.state.get(issueState(issueId, REPORT_META_KEY));
-        const reportMeta = asRecord(metaRaw) as unknown as ReportMeta;
-        const reportAt = reportMeta.at ? Date.parse(reportMeta.at) : NaN;
+        const readReportAt = async () => {
+          const meta = asRecord(await ctx.state.get(issueState(issueId, REPORT_META_KEY))) as unknown as ReportMeta;
+          return meta.at ? Date.parse(meta.at) : NaN;
+        };
+        let reportAt = await readReportAt();
+        if (Number.isNaN(reportAt) || reportAt < Date.parse(row.startedAt)) {
+          await syncReport(issueId, companyId);
+          reportAt = await readReportAt();
+        }
         if (Number.isNaN(reportAt) || reportAt < Date.parse(row.startedAt)) {
           await recordTrap(
             issueId,
@@ -793,6 +821,8 @@ export function createGateHandlers(ctx: GateCtx) {
         statusCache,
       );
       if (checked.closed) continue;
+      // Queued work is not late: nobody was asked to start it.
+      if ((await cachedIssueStatus(entry.issueId, entry.companyId, statusCache)).status === "backlog") continue;
       for (const item of overdue(checked.stages, new Date(), thresholds, meta.taskThresholdMin)) {
         await recordTrap(
           entry.issueId,
@@ -853,6 +883,7 @@ export function createGateHandlers(ctx: GateCtx) {
               statusCache,
             );
             if (checked.closed) continue;
+            if ((await cachedIssueStatus(issueId, companyId, statusCache)).status === "backlog") continue;
             for (const item of overdue(checked.stages, new Date(), config.thresholds, meta.taskThresholdMin)) {
               body.push({ issueId, stage: item.stage, overdueMin: item.overdueMin, owner: item.owner });
             }

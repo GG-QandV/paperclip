@@ -128,6 +128,7 @@ export function autoControllerStages(
 // ---------------------------------------------------------------------------
 
 export const RETURN_BY = "auto:return";
+export const QUEUED_BY = "auto:queued";
 
 const RETURNED_FROM = new Set(["in_review", "done", "cancelled"]);
 
@@ -138,6 +139,10 @@ export function beginReturnCycle(
   previousStatus: string | null | undefined,
   at: string,
 ): StageMap {
+  // Leaving the backlog: the clock for `started` runs from now, not from creation.
+  if (previousStatus === "backlog" && (status === "todo" || status === "in_progress") && !stages.started) {
+    return { ...stages, initiated: { at, by: QUEUED_BY, thresholdMin: 0 } };
+  }
   const returned =
     status === "todo" ||
     (status === "in_progress" && previousStatus != null && RETURNED_FROM.has(previousStatus));

@@ -711,6 +711,47 @@ describe("reconcile survives the host's rules for job calls", () => {
   });
 });
 
+describe("no false traps when events were lost", () => {
+  const run = {
+    id: "run-11",
+    company_id: COMPANY,
+    agent_id: EXECUTOR,
+    status: "succeeded",
+    started_at: new Date("2026-12-20T09:00:00.000Z"),
+    finished_at: new Date("2026-12-20T09:10:00.000Z"),
+    context_snapshot: { issueId: ISSUE },
+  };
+  const kinds = async (issueStatus: string, reportAt: string | null) => {
+    const fake = makeFakeCtx();
+    fake.putIssue(issueStatus, "2026-12-20T09:20:00.000Z");
+    if (reportAt) {
+      (fake.ctx.issues.documents as { get: unknown }).get = async (_id: string, key: string) =>
+        key === "report" ? { body: VALID_REPORT, updatedAt: new Date(reportAt) } : null;
+    }
+    fake.setDbRows([run]);
+    await createGateHandlers(fake.ctx).handleJob();
+    return fake.traps().map((t) => t.kind);
+  };
+
+  it("a report only in the document: no no_report, no closed_without_report", async () => {
+    expect(await kinds("done", "2026-12-20T09:05:00.000Z")).toEqual([]);
+  });
+  it("no document at all -> both traps (negative control)", async () => {
+    expect((await kinds("done", null)).sort()).toEqual(["closed_without_report", "no_report"]);
+  });
+  it("backlog is never overdue, todo is", async () => {
+    for (const [status, expected] of [["backlog", 0], ["todo", 1]] as const) {
+      const fake = makeFakeCtx();
+      fake.putIssue(status);
+      fake.setDbRows([]);
+      const handlers = createGateHandlers(fake.ctx);
+      await handlers.handleEvent(event("issue.created", "2026-12-20T09:00:00.000Z", {}));
+      await handlers.handleJob();
+      expect(fake.traps().filter((t) => t.kind === "overdue"), status).toHaveLength(expected);
+    }
+  });
+});
+
 describe("closed issues are never overdue (TASK-011)", () => {
   const UPDATED_AT = "2026-12-20T11:00:00.000Z";
 
