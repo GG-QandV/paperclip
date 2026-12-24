@@ -12,6 +12,8 @@ import {
 import {
   applyStage,
   autoControllerStages,
+  beginReturnCycle,
+  isPreviousCycleRun,
   isGateStage,
   overdue,
   reconcileRunRow,
@@ -214,7 +216,13 @@ export function createGateHandlers(ctx: GateCtx) {
     // Overdue detail embeds a growing minute count; dedup on (stage, sinceStage).
     if (
       trap.kind === "overdue" &&
-      traps.some((t) => t.kind === "overdue" && overdueKey(t.detail) === overdueKey(trap.detail))
+      traps.some(
+        (t) =>
+          t.kind === "overdue" &&
+          overdueKey(t.detail) === overdueKey(trap.detail) &&
+          // A trap detected before this cycle's stage began is from an earlier cycle.
+          (!trap.eventAt || Date.parse(t.at) >= Date.parse(trap.eventAt)),
+      )
     ) {
       return false;
     }
@@ -539,12 +547,15 @@ export function createGateHandlers(ctx: GateCtx) {
           if (!issueId || !runId) return;
           await registerKnownIssue(issueId, companyId);
           const by = asString(payload.agentId) ?? "executor";
-          await applyStageToIssue(issueId, companyId, "executed", at, by);
           const run = await upsertRun(issueId, runId, {
             startedAt: asString(payload.startedAt) ?? at,
             finishedAt: at,
             status: asString(payload.status) ?? event.eventType,
           });
+          // A run that outlives a return must not close the new cycle's stage.
+          if (!isPreviousCycleRun(await getStages(issueId), run.startedAt)) {
+            await applyStageToIssue(issueId, companyId, "executed", at, by);
+          }
 
           if (event.eventType === "agent.run.failed") {
             const errorText = asString(payload.error) ?? "run failed";
@@ -604,7 +615,15 @@ export function createGateHandlers(ctx: GateCtx) {
             status = issue?.status ?? null;
           }
           const config = await getConfig(companyId);
-          const currentStages = await getStages(issueId);
+          const storedStages = await getStages(issueId);
+          // Only an explicit status change is a return; a comment on a todo
+          // issue also arrives as issue.updated.
+          const explicitStatus =
+            asString(payload.status) ?? asString(statusChange.to) ?? asString(statusChange.status);
+          const previousStatus =
+            asString(asRecord(payload._previous).status) ?? asString(statusChange.from);
+          const currentStages = beginReturnCycle(storedStages, explicitStatus, previousStatus, at);
+          if (currentStages !== storedStages) await setStages(issueId, currentStages);
           const result = autoControllerStages(currentStages, status, at, config.thresholds);
           if (result.stages !== currentStages) await setStages(issueId, result.stages);
           if (result.closedWithoutReport) {

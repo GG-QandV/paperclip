@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createGateHandlers, type GateCtx, type GateApiRequestInput } from "../src/handlers.js";
 import { sha256Hex } from "../src/logic/auth.js";
 import { GATE_LINE } from "../src/logic/task.js";
@@ -579,6 +579,62 @@ describe("auto controller stages on issue.updated (TASK-010)", () => {
     const body = res.body as Array<{ issueId?: string }>;
     expect(body.length).toBeGreaterThan(0);
     for (const t of body) expect(t.issueId).toBe(ISSUE);
+  });
+});
+
+describe("return for rework on issue.updated", () => {
+  const stored = {
+    initiated: { at: "2026-12-20T09:00:00.000Z", by: "system", thresholdMin: 0 },
+    executed: { at: "2026-12-20T10:00:00.000Z", by: EXECUTOR, thresholdMin: 120 },
+    recorded: { at: "2026-12-20T10:00:00.000Z", by: EXECUTOR, thresholdMin: 15 },
+  };
+  const RETURN_AT = "2026-12-20T11:00:00.000Z";
+
+  it("status todo with _previous in_review -> only a new initiated stage remains", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("todo");
+    fake.state.set("issue:issue-1:gate.stages", stored);
+    const handlers = createGateHandlers(fake.ctx);
+    await handlers.handleEvent(event("issue.updated", RETURN_AT, { status: "todo", _previous: { status: "in_review" } }));
+    expect(Object.keys(fake.stages())).toEqual(["initiated"]);
+    expect((fake.stages().initiated as { by: string }).by).toBe("auto:return");
+  });
+
+  it("issue.updated without a status keeps the stages (negative control)", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("todo");
+    fake.state.set("issue:issue-1:gate.stages", stored);
+    const handlers = createGateHandlers(fake.ctx);
+    await handlers.handleEvent(event("issue.updated", RETURN_AT, { title: "x" }));
+    expect(fake.stages().recorded).toBeTruthy();
+  });
+
+  it("the same overdue stage raises one more trap in the second cycle", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue("todo");
+    fake.state.set("issue:issue-1:gate.stages", {
+      initiated: { at: "2026-12-20T09:00:00.000Z", by: "system", thresholdMin: 0 },
+    });
+    fake.setDbRows([]);
+    const handlers = createGateHandlers(fake.ctx);
+    await handlers.handleEvent(event("issue.created", "2026-12-20T09:00:00.000Z", {}));
+    await handlers.handleJob();
+    await handlers.handleJob();
+    const overdueTraps = () => fake.traps().filter((t) => t.kind === "overdue").length;
+    expect(overdueTraps()).toBe(1);
+    // The new cycle begins after the first trap was detected.
+    const later = new Date(Date.now() + 1).toISOString();
+    fake.state.set("issue:issue-1:gate.stages", {
+      initiated: { at: later, by: "auto:return", thresholdMin: 0 },
+    });
+    vi.useFakeTimers({ now: Date.now() + 60 * 60_000 });
+    try {
+      await handlers.handleJob();
+      await handlers.handleJob();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(overdueTraps()).toBe(2);
   });
 });
 

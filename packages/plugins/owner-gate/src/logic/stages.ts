@@ -121,6 +121,40 @@ export function autoControllerStages(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Return for rework: the issue goes back to work after a run or a report, so
+// supervision starts a new cycle. Without this the first cycle's stages would
+// hide every overdue stage of the second one (first write wins).
+// ---------------------------------------------------------------------------
+
+export const RETURN_BY = "auto:return";
+
+const RETURNED_FROM = new Set(["in_review", "done", "cancelled"]);
+
+/** New stage map when this status change returns the issue to work, else the same map. */
+export function beginReturnCycle(
+  stages: StageMap,
+  status: string | null | undefined,
+  previousStatus: string | null | undefined,
+  at: string,
+): StageMap {
+  const returned =
+    status === "todo" ||
+    (status === "in_progress" && previousStatus != null && RETURNED_FROM.has(previousStatus));
+  if (!returned || status === previousStatus) return stages;
+  const finished = (["executed", "recorded", ...CONTROLLER_STAGES] as GateStage[])
+    .flatMap((stage) => (stages[stage] ? [Date.parse(stages[stage]!.at)] : []));
+  // Nothing was finished yet, or the event is older than the current cycle.
+  if (finished.length === 0 || !(Date.parse(at) > Math.max(...finished))) return stages;
+  return { initiated: { at, by: RETURN_BY, thresholdMin: 0 } };
+}
+
+/** True for a run that started before the latest return: it belongs to the previous cycle. */
+export function isPreviousCycleRun(stages: StageMap, startedAt: string | null | undefined): boolean {
+  const start = stages.initiated;
+  return start?.by === RETURN_BY && startedAt != null && Date.parse(startedAt) < Date.parse(start.at);
+}
+
 export interface OverdueEntry {
   stage: GateStage;
   overdueMin: number;
@@ -202,13 +236,16 @@ export function reconcileRunRow(
   let next = stages;
   const traps: ReconcileTrap[] = [];
   const by = "reconcile";
+  const previousCycle = isPreviousCycleRun(stages, row.startedAt);
 
-  if (row.startedAt) {
+  if (row.startedAt && !previousCycle) {
     next = applyStage(next, "started", row.startedAt, by, thresholds.started);
   }
 
   if (row.status === "interrupted") {
-    next = applyStage(next, "executed", row.finishedAt ?? nowIso, by, thresholds.executed);
+    if (!previousCycle) {
+      next = applyStage(next, "executed", row.finishedAt ?? nowIso, by, thresholds.executed);
+    }
     traps.push({
       kind: "run_interrupted",
       runId: row.runId,
@@ -217,7 +254,7 @@ export function reconcileRunRow(
     return { stages: next, traps };
   }
 
-  if (TERMINAL_RUN_STATUSES.has(row.status)) {
+  if (!previousCycle && TERMINAL_RUN_STATUSES.has(row.status)) {
     next = applyStage(next, "executed", row.finishedAt ?? nowIso, by, thresholds.executed);
   }
 
