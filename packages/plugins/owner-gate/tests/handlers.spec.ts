@@ -672,47 +672,42 @@ describe("reconcile survives the host's rules for job calls", () => {
     context_snapshot: { issueId: ISSUE },
   };
 
-  async function runWith(query: (sql: string, call: number) => unknown) {
+  function setup(query: (sql: string, call: number) => unknown) {
     const fake = makeFakeCtx();
     fake.putIssue();
     let calls = 0;
     fake.ctx.db.query = (async (sql: string) => query(sql, ++calls)) as typeof fake.ctx.db.query;
-    const handlers = createGateHandlers(fake.ctx);
-    vi.useFakeTimers();
-    try {
-      const done = handlers.handleJob();
-      await vi.advanceTimersByTimeAsync(60_000);
-      await done;
-    } finally {
-      vi.useRealTimers();
-    }
-    return { fake, calls: () => calls };
+    return { fake, handlers: createGateHandlers(fake.ctx), calls: () => calls };
   }
+  const overdueRequest = () => stageRequest({ routeKey: "overdue", method: "GET", path: "/overdue", body: null });
 
   it("reads heartbeat_runs with its schema name", async () => {
     let seen = "";
-    await runWith((sql) => ((seen = sql), []));
+    const { handlers } = setup((sql) => ((seen = sql), []));
+    await handlers.handleJob();
     expect(seen).toMatch(/FROM public\.heartbeat_runs/);
   });
 
-  it("starts the pass over when another invocation is active", async () => {
-    const { fake, calls } = await runWith((_sql, call) => {
-      if (call < 3) throw new Error("Missing or unknown invocation scope");
+  it("a refused pass runs inside the next overdue request, once", async () => {
+    const { fake, handlers, calls } = setup((_sql, call) => {
+      if (call === 1) throw new Error("Missing or unknown invocation scope");
       return [row];
     });
-    expect(calls()).toBe(3);
+    await handlers.handleJob();
+    expect(fake.stages().executed).toBeUndefined();
+    expect((await handlers.handleApiRequest(overdueRequest())).status).toBe(200);
     expect(fake.stages().executed).toBeTruthy();
+    await handlers.handleApiRequest(overdueRequest());
+    expect(calls()).toBe(2);
   });
 
-  it("gives up after the last delay, and does not retry other errors (negative control)", async () => {
-    const scope = await runWith(() => {
-      throw new Error("Missing or unknown invocation scope");
-    });
-    expect(scope.calls()).toBe(5);
-    const other = await runWith(() => {
-      throw new Error("boom");
-    });
-    expect(other.calls()).toBe(1);
+  it("another error or a good pass defers nothing (negative control)", async () => {
+    for (const query of [() => { throw new Error("boom"); }, () => []]) {
+      const { handlers, calls } = setup(query);
+      await handlers.handleJob();
+      await handlers.handleApiRequest(overdueRequest());
+      expect(calls()).toBe(1);
+    }
   });
 });
 

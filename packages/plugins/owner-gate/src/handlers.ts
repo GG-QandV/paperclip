@@ -66,7 +66,6 @@ const RUNS_KEY = "gate.runs";
 const KNOWN_ISSUES_KEY = "gate.knownIssues";
 const COMMENTED_KEY = "gate.commented";
 const MAX_KNOWN_ISSUES = 1000;
-export const JOB_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
 
 function isInvocationScopeError(err: unknown): boolean {
   return err instanceof Error && err.message.includes("Missing or unknown invocation scope");
@@ -669,26 +668,25 @@ export function createGateHandlers(ctx: GateCtx) {
   // Reconcile job (SPEC-001 §3.1 P3)
   // -------------------------------------------------------------------------
 
-  /**
-   * The host refuses a job's calls while another invocation of this plugin is
-   * active (an event or API request landing on the same tick). The pass is
-   * idempotent, so it starts over after a short wait instead of being lost.
-   */
+  // The host refuses a job's calls for up to 15 minutes after any event (event
+  // invocations expire by TTL), so on a busy company the scheduled pass is
+  // refused. The missed pass then runs inside the watchdog's next GET overdue,
+  // which carries a company scope of its own.
+  let reconcileMissed = false;
+
   async function handleJob(): Promise<void> {
-    for (const delayMs of [...JOB_RETRY_DELAYS_MS, null]) {
-      try {
-        await reconcilePass();
-        return;
-      } catch (err) {
-        if (delayMs !== null && isInvocationScopeError(err)) {
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
-          continue;
-        }
-        ctx.logger.error("owner-gate: reconcile job failed", {
-          error: err instanceof Error ? err.message : String(err),
-        });
+    try {
+      await reconcilePass();
+      reconcileMissed = false;
+    } catch (err) {
+      if (isInvocationScopeError(err)) {
+        reconcileMissed = true;
+        ctx.logger.info("owner-gate: reconcile deferred to the next overdue request");
         return;
       }
+      ctx.logger.error("owner-gate: reconcile job failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -840,6 +838,7 @@ export function createGateHandlers(ctx: GateCtx) {
         case "overdue": {
           const companyId = input.companyId;
           if (!companyId) return { status: 400, body: { error: "Unable to resolve company" } };
+          if (reconcileMissed) await handleJob();
           const config = await getConfig(companyId);
           const body: Array<{ issueId: string; stage: GateStage; overdueMin: number; owner: string }> = [];
           const statusCache: IssueStatusCache = new Map();
