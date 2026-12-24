@@ -697,6 +697,15 @@ export function createGateHandlers(ctx: GateCtx) {
   // which carries a company scope of its own.
   let reconcileMissed = false;
 
+  /**
+   * A refused pass also runs right after the next event, inside that event's
+   * company scope, so it does not depend on the watchdog being alive.
+   */
+  async function handleEventThenMissed(event: PluginEvent): Promise<void> {
+    await handleEvent(event);
+    if (reconcileMissed) await handleJob();
+  }
+
   async function handleJob(): Promise<void> {
     try {
       await reconcilePass();
@@ -973,7 +982,7 @@ export function createGateHandlers(ctx: GateCtx) {
     }
   }
 
-  return { handleEvent, handleApiRequest, handleJob, clearConfigCache };
+  return { handleEvent: handleEventThenMissed, handleApiRequest, handleJob, clearConfigCache };
 }
 
 export type GateHandlers = ReturnType<typeof createGateHandlers>;

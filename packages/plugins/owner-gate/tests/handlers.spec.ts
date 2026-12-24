@@ -701,6 +701,17 @@ describe("reconcile survives the host's rules for job calls", () => {
     expect(calls()).toBe(2);
   });
 
+  it("a refused pass also runs after the next event, without the watchdog", async () => {
+    const { fake, handlers, calls } = setup((_sql, call) => {
+      if (call === 1) throw new Error("Missing or unknown invocation scope");
+      return [row];
+    });
+    await handlers.handleJob();
+    await handlers.handleEvent(event("issue.created", "2026-12-20T09:00:00.000Z", {}));
+    expect(calls()).toBe(2);
+    expect(fake.stages().executed).toBeTruthy();
+  });
+
   it("another error or a good pass defers nothing (negative control)", async () => {
     for (const query of [() => { throw new Error("boom"); }, () => []]) {
       const { handlers, calls } = setup(query);
