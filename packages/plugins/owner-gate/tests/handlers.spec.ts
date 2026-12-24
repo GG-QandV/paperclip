@@ -730,6 +730,8 @@ describe("no false traps when events were lost", () => {
     }
     fake.setDbRows([run]);
     await createGateHandlers(fake.ctx).handleJob();
+    // A pass that crashes records no traps either, so prove it got through.
+    expect(Boolean(fake.stages().recorded)).toBe(reportAt != null);
     return fake.traps().map((t) => t.kind);
   };
 
