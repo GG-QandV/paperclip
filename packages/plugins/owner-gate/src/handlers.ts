@@ -66,6 +66,11 @@ const RUNS_KEY = "gate.runs";
 const KNOWN_ISSUES_KEY = "gate.knownIssues";
 const COMMENTED_KEY = "gate.commented";
 const MAX_KNOWN_ISSUES = 1000;
+export const JOB_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
+
+function isInvocationScopeError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("Missing or unknown invocation scope");
+}
 const COMMENT_EXEMPT_KINDS = new Set<Trap["kind"]>(["overdue", "stage_auth_denied"]);
 const CLOSED_WITHOUT_REPORT_DETAIL = "issue reached done without a recorded report stage";
 
@@ -136,7 +141,8 @@ export function createGateHandlers(ctx: GateCtx) {
       ctx.logger.warn("owner-gate: failed to read config, using defaults", {
         error: err instanceof Error ? err.message : String(err),
       });
-      parsed = parseGateConfig(null);
+      // Not cached: a refused read must not pin the defaults.
+      return parseGateConfig(null);
     }
     configCache.set(key, parsed);
     return parsed;
@@ -663,129 +669,147 @@ export function createGateHandlers(ctx: GateCtx) {
   // Reconcile job (SPEC-001 §3.1 P3)
   // -------------------------------------------------------------------------
 
+  /**
+   * The host refuses a job's calls while another invocation of this plugin is
+   * active (an event or API request landing on the same tick). The pass is
+   * idempotent, so it starts over after a short wait instead of being lost.
+   */
   async function handleJob(): Promise<void> {
-    const at = nowIso();
-    try {
-      // TASK-012 P3: thresholds are per-company. getConfig caches per
-      // companyId, so each row/issue below loads its own company's config
-      // (never known[0]'s).
-      // TASK-011: statuses fetched once per issue per reconcile pass.
-      const statusCache: IssueStatusCache = new Map();
-
-      let rows: Array<Record<string, unknown>> = [];
+    for (const delayMs of [...JOB_RETRY_DELAYS_MS, null]) {
       try {
-        rows = (await ctx.db.query(
-          `SELECT id, company_id, agent_id, status, started_at, finished_at, context_snapshot
-             FROM heartbeat_runs
-            WHERE started_at >= now() - interval '24 hours'
-            ORDER BY started_at DESC
-            LIMIT 500`,
-        )) as Array<Record<string, unknown>>;
+        await reconcilePass();
+        return;
       } catch (err) {
-        ctx.logger.warn("owner-gate: heartbeat_runs read failed", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-
-      for (const raw of rows) {
-        let snapshot: Record<string, unknown>;
-        try {
-          const snapshotRaw = raw.context_snapshot;
-          snapshot =
-            typeof snapshotRaw === "string"
-              ? (JSON.parse(snapshotRaw || "{}") as Record<string, unknown>)
-              : asRecord(snapshotRaw);
-        } catch (err) {
-          ctx.logger.warn("owner-gate: skipping run row with unparsable context_snapshot", {
-            runId: String(raw.id ?? ""),
-            error: err instanceof Error ? err.message : String(err),
-          });
+        if (delayMs !== null && isInvocationScopeError(err)) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
           continue;
         }
-        const issueId = asString(snapshot.issueId);
-        const companyId =
-          asString(raw.company_id) ??
-          (issueId ? (await getKnownIssues()).find((k) => k.issueId === issueId)?.companyId : undefined);
-        const runId = asString(raw.id);
-        if (!issueId || !companyId || !runId) continue;
-        await registerKnownIssue(issueId, companyId);
+        ctx.logger.error("owner-gate: reconcile job failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+    }
+  }
 
-        const row: HeartbeatRunRow = {
-          runId,
-          status: asString(raw.status) ?? "",
-          startedAt: toIso(raw.started_at),
-          finishedAt: toIso(raw.finished_at),
-        };
-        const stages = await getStages(issueId);
-        const rowThresholds = (await getConfig(companyId)).thresholds;
-        const result = reconcileRunRow(stages, row, at, rowThresholds);
-        if (result.stages !== stages) await setStages(issueId, result.stages);
-        for (const trap of result.traps) {
-          // TASK-012 P1: at = detection (this job); the run's own time is eventAt.
+  async function reconcilePass(): Promise<void> {
+    const at = nowIso();
+    // TASK-012 P3: thresholds are per-company. getConfig caches per
+    // companyId, so each row/issue below loads its own company's config
+    // (never known[0]'s).
+    // TASK-011: statuses fetched once per issue per reconcile pass.
+    const statusCache: IssueStatusCache = new Map();
+
+    let rows: Array<Record<string, unknown>> = [];
+    try {
+      rows = (await ctx.db.query(
+        `SELECT id, company_id, agent_id, status, started_at, finished_at, context_snapshot
+           FROM public.heartbeat_runs
+          WHERE started_at >= now() - interval '24 hours'
+          ORDER BY started_at DESC
+          LIMIT 500`,
+      )) as Array<Record<string, unknown>>;
+    } catch (err) {
+      if (isInvocationScopeError(err)) throw err;
+      ctx.logger.warn("owner-gate: heartbeat_runs read failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    for (const raw of rows) {
+      let snapshot: Record<string, unknown>;
+      try {
+        const snapshotRaw = raw.context_snapshot;
+        snapshot =
+          typeof snapshotRaw === "string"
+            ? (JSON.parse(snapshotRaw || "{}") as Record<string, unknown>)
+            : asRecord(snapshotRaw);
+      } catch (err) {
+        ctx.logger.warn("owner-gate: skipping run row with unparsable context_snapshot", {
+          runId: String(raw.id ?? ""),
+          error: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+      const issueId = asString(snapshot.issueId);
+      const companyId =
+        asString(raw.company_id) ??
+        (issueId ? (await getKnownIssues()).find((k) => k.issueId === issueId)?.companyId : undefined);
+      const runId = asString(raw.id);
+      if (!issueId || !companyId || !runId) continue;
+      await registerKnownIssue(issueId, companyId);
+
+      const row: HeartbeatRunRow = {
+        runId,
+        status: asString(raw.status) ?? "",
+        startedAt: toIso(raw.started_at),
+        finishedAt: toIso(raw.finished_at),
+      };
+      const stages = await getStages(issueId);
+      const rowThresholds = (await getConfig(companyId)).thresholds;
+      const result = reconcileRunRow(stages, row, at, rowThresholds);
+      if (result.stages !== stages) await setStages(issueId, result.stages);
+      for (const trap of result.traps) {
+        // TASK-012 P1: at = detection (this job); the run's own time is eventAt.
+        await recordTrap(
+          issueId,
+          companyId,
+          makeTrap(trap.kind, at, trap.detail, trap.runId, undefined, row.finishedAt ?? row.startedAt ?? undefined),
+        );
+      }
+
+      const terminal = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
+      if (terminal.has(row.status) && row.startedAt) {
+        const metaRaw = await ctx.state.get(issueState(issueId, REPORT_META_KEY));
+        const reportMeta = asRecord(metaRaw) as unknown as ReportMeta;
+        const reportAt = reportMeta.at ? Date.parse(reportMeta.at) : NaN;
+        if (Number.isNaN(reportAt) || reportAt < Date.parse(row.startedAt)) {
           await recordTrap(
             issueId,
             companyId,
-            makeTrap(trap.kind, at, trap.detail, trap.runId, undefined, row.finishedAt ?? row.startedAt ?? undefined),
+            makeTrap(
+              "no_report",
+              at,
+              `run ${runId} ended without a report update (reconcile)`,
+              runId,
+              undefined,
+              row.finishedAt ?? row.startedAt ?? undefined,
+            ),
           );
         }
-
-        const terminal = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
-        if (terminal.has(row.status) && row.startedAt) {
-          const metaRaw = await ctx.state.get(issueState(issueId, REPORT_META_KEY));
-          const reportMeta = asRecord(metaRaw) as unknown as ReportMeta;
-          const reportAt = reportMeta.at ? Date.parse(reportMeta.at) : NaN;
-          if (Number.isNaN(reportAt) || reportAt < Date.parse(row.startedAt)) {
-            await recordTrap(
-              issueId,
-              companyId,
-              makeTrap(
-                "no_report",
-                at,
-                `run ${runId} ended without a report update (reconcile)`,
-                runId,
-                undefined,
-                row.finishedAt ?? row.startedAt ?? undefined,
-              ),
-            );
-          }
-        }
       }
+    }
 
-      // Overdue sweep over known issues. Refresh the registry so issues first
-      // seen via heartbeat rows above are swept too (TASK-011 closed check).
-      // TASK-012 P3: thresholds of each entry's own company.
-      for (const entry of await getKnownIssues()) {
-        const thresholds: GateThresholds = (await getConfig(entry.companyId)).thresholds;
-        const stages = await getStages(entry.issueId);
-        const meta = await getMeta(entry.issueId);
-        const checked = await reconcileClosedIssue(
+    // Overdue sweep over known issues. Refresh the registry so issues first
+    // seen via heartbeat rows above are swept too (TASK-011 closed check).
+    // TASK-012 P3: thresholds of each entry's own company.
+    for (const entry of await getKnownIssues()) {
+      const thresholds: GateThresholds = (await getConfig(entry.companyId)).thresholds;
+      const stages = await getStages(entry.issueId);
+      const meta = await getMeta(entry.issueId);
+      const checked = await reconcileClosedIssue(
+        entry.issueId,
+        entry.companyId,
+        stages,
+        thresholds,
+        statusCache,
+      );
+      if (checked.closed) continue;
+      for (const item of overdue(checked.stages, new Date(), thresholds, meta.taskThresholdMin)) {
+        await recordTrap(
           entry.issueId,
           entry.companyId,
-          stages,
-          thresholds,
-          statusCache,
+          makeTrap(
+            "overdue",
+            at,
+            `stage ${item.stage} overdue by ${item.overdueMin} min (since ${item.sinceStage})`,
+            undefined,
+            undefined,
+            checked.stages[item.sinceStage]?.at,
+          ),
+          { comment: false },
         );
-        if (checked.closed) continue;
-        for (const item of overdue(checked.stages, new Date(), thresholds, meta.taskThresholdMin)) {
-          await recordTrap(
-            entry.issueId,
-            entry.companyId,
-            makeTrap(
-              "overdue",
-              at,
-              `stage ${item.stage} overdue by ${item.overdueMin} min (since ${item.sinceStage})`,
-              undefined,
-              undefined,
-              checked.stages[item.sinceStage]?.at,
-            ),
-            { comment: false },
-          );
-        }
       }
-    } catch (err) {
-      ctx.logger.error("owner-gate: reconcile job failed", {
-        error: err instanceof Error ? err.message : String(err),
-      });
     }
   }
 

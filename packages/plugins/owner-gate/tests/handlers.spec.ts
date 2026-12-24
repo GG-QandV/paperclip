@@ -661,6 +661,61 @@ describe("reconcile job (SPEC-001 §3.1 P3)", () => {
   });
 });
 
+describe("reconcile survives the host's rules for job calls", () => {
+  const row = {
+    id: "run-10",
+    company_id: COMPANY,
+    agent_id: EXECUTOR,
+    status: "succeeded",
+    started_at: new Date("2026-12-20T09:00:00.000Z"),
+    finished_at: new Date("2026-12-20T09:10:00.000Z"),
+    context_snapshot: { issueId: ISSUE },
+  };
+
+  async function runWith(query: (sql: string, call: number) => unknown) {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    let calls = 0;
+    fake.ctx.db.query = (async (sql: string) => query(sql, ++calls)) as typeof fake.ctx.db.query;
+    const handlers = createGateHandlers(fake.ctx);
+    vi.useFakeTimers();
+    try {
+      const done = handlers.handleJob();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+    return { fake, calls: () => calls };
+  }
+
+  it("reads heartbeat_runs with its schema name", async () => {
+    let seen = "";
+    await runWith((sql) => ((seen = sql), []));
+    expect(seen).toMatch(/FROM public\.heartbeat_runs/);
+  });
+
+  it("starts the pass over when another invocation is active", async () => {
+    const { fake, calls } = await runWith((_sql, call) => {
+      if (call < 3) throw new Error("Missing or unknown invocation scope");
+      return [row];
+    });
+    expect(calls()).toBe(3);
+    expect(fake.stages().executed).toBeTruthy();
+  });
+
+  it("gives up after the last delay, and does not retry other errors (negative control)", async () => {
+    const scope = await runWith(() => {
+      throw new Error("Missing or unknown invocation scope");
+    });
+    expect(scope.calls()).toBe(5);
+    const other = await runWith(() => {
+      throw new Error("boom");
+    });
+    expect(other.calls()).toBe(1);
+  });
+});
+
 describe("closed issues are never overdue (TASK-011)", () => {
   const UPDATED_AT = "2026-12-20T11:00:00.000Z";
 
