@@ -68,6 +68,17 @@ const KNOWN_ISSUES_KEY = "gate.knownIssues";
 const COMMENTED_KEY = "gate.commented";
 const MAX_KNOWN_ISSUES = 1000;
 
+// The host cuts an API request off after 30 s. GET overdue does its optional
+// work (missed reconcile, closed issues) within these limits and carries on
+// from the same place in the next request.
+const RECONCILE_BUDGET_MS = 8_000;
+const OVERDUE_BUDGET_MS = 18_000;
+/** A settled closed issue is read again after this long, in case its events were lost. */
+const SETTLED_TTL_MS = 60 * 60_000;
+const OPEN_STATUSES = "todo,in_progress,in_review,blocked";
+const OPEN_PAGE = 200;
+const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
+
 function isInvocationScopeError(err: unknown): boolean {
   return err instanceof Error && err.message.includes("Missing or unknown invocation scope");
 }
@@ -125,8 +136,28 @@ function overdueKey(detail: string): string {
   return m ? `${m[1]}|${m[2]}` : detail;
 }
 
-export function createGateHandlers(ctx: GateCtx) {
+export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => number }) {
+  const clock = options?.clock ?? Date.now;
   const configCache = new Map<string, GateConfig>();
+
+  // Closed issues with everything recorded -> when that was checked. In memory
+  // only: a restarted worker checks them once more. Any event for the issue,
+  // or its presence among the open ones, removes it.
+  const settled = new Map<string, number>();
+  /** Traps of settled issues, so that GET traps does not read them every time. */
+  const settledTraps = new Map<string, Trap[]>();
+  let trapWrites = 0;
+
+  function isSettled(issueId: string): boolean {
+    const at = settled.get(issueId);
+    return at != null && clock() - at < SETTLED_TTL_MS;
+  }
+
+  function unsettle(issueId: string | null | undefined): void {
+    if (!issueId) return;
+    settled.delete(issueId);
+    settledTraps.delete(issueId);
+  }
 
   const nowIso = () => new Date().toISOString();
 
@@ -168,6 +199,17 @@ export function createGateHandlers(ctx: GateCtx) {
   async function getTraps(issueId: string): Promise<Trap[]> {
     const value = await ctx.state.get(issueState(issueId, TRAPS_KEY));
     return Array.isArray(value) ? (value as Trap[]) : [];
+  }
+
+  async function getTrapsCached(issueId: string): Promise<Trap[]> {
+    if (!isSettled(issueId)) return getTraps(issueId);
+    const cached = settledTraps.get(issueId);
+    if (cached) return cached;
+    const writesBefore = trapWrites;
+    const traps = await getTraps(issueId);
+    // A trap written during the read may be missing from it.
+    if (trapWrites === writesBefore && isSettled(issueId)) settledTraps.set(issueId, traps);
+    return traps;
   }
 
   async function getMeta(issueId: string): Promise<IssueMeta> {
@@ -233,6 +275,8 @@ export function createGateHandlers(ctx: GateCtx) {
       return false;
     }
     await ctx.state.set(issueState(issueId, TRAPS_KEY), appendTrap(traps, trap));
+    trapWrites++;
+    settledTraps.delete(issueId);
 
     const wantComment = options?.comment ?? !COMMENT_EXEMPT_KINDS.has(trap.kind);
     if (wantComment && companyId) {
@@ -361,6 +405,7 @@ export function createGateHandlers(ctx: GateCtx) {
         ),
       );
     }
+    settled.set(issueId, clock());
     return { stages: result.stages, closed: true };
   }
 
@@ -696,20 +741,30 @@ export function createGateHandlers(ctx: GateCtx) {
   // refused. The missed pass then runs inside the watchdog's next GET overdue,
   // which carries a company scope of its own.
   let reconcileMissed = false;
+  let reconcileRunning = false;
+  /** Finished runs already reconciled; a pass that ran out of time skips them. */
+  let handledRuns = new Set<string>();
 
   /**
    * A refused pass also runs right after the next event, inside that event's
    * company scope, so it does not depend on the watchdog being alive.
    */
   async function handleEventThenMissed(event: PluginEvent): Promise<void> {
+    const eventIssues = [event.entityId, asString(asRecord(event.payload).issueId)];
+    eventIssues.forEach(unsettle);
     await handleEvent(event);
+    // Again: a pass running meanwhile may have settled it on the old status.
+    eventIssues.forEach(unsettle);
     if (reconcileMissed) await handleJob();
   }
 
   async function handleJob(): Promise<void> {
+    // One pass at a time: events arriving during a pass must not start more.
+    if (reconcileRunning) return;
+    reconcileRunning = true;
     try {
-      await reconcilePass();
-      reconcileMissed = false;
+      // An unfinished pass continues in the next event or overdue request.
+      reconcileMissed = !(await reconcilePass(clock() + RECONCILE_BUDGET_MS));
     } catch (err) {
       if (isInvocationScopeError(err)) {
         reconcileMissed = true;
@@ -719,10 +774,13 @@ export function createGateHandlers(ctx: GateCtx) {
       ctx.logger.error("owner-gate: reconcile job failed", {
         error: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      reconcileRunning = false;
     }
   }
 
-  async function reconcilePass(): Promise<void> {
+  /** Returns false when the deadline came before everything was checked. */
+  async function reconcilePass(deadline: number): Promise<boolean> {
     const at = nowIso();
     // TASK-012 P3: thresholds are per-company. getConfig caches per
     // companyId, so each row/issue below loads its own company's config
@@ -746,7 +804,13 @@ export function createGateHandlers(ctx: GateCtx) {
       });
     }
 
+    // Forget runs that left the 24 h window.
+    const rowIds = new Set(rows.map((raw) => String(raw.id ?? "")));
+    handledRuns = new Set([...handledRuns].filter((id) => rowIds.has(id)));
+
     for (const raw of rows) {
+      if (handledRuns.has(String(raw.id ?? ""))) continue;
+      if (clock() >= deadline) return false;
       let snapshot: Record<string, unknown>;
       try {
         const snapshotRaw = raw.context_snapshot;
@@ -788,8 +852,7 @@ export function createGateHandlers(ctx: GateCtx) {
         );
       }
 
-      const terminal = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
-      if (terminal.has(row.status) && row.startedAt) {
+      if (TERMINAL_RUN_STATUSES.has(row.status) && row.startedAt) {
         const readReportAt = async () => {
           const meta = asRecord(await ctx.state.get(issueState(issueId, REPORT_META_KEY))) as unknown as ReportMeta;
           return meta.at ? Date.parse(meta.at) : NaN;
@@ -813,6 +876,7 @@ export function createGateHandlers(ctx: GateCtx) {
             ),
           );
         }
+        handledRuns.add(runId);
       }
     }
 
@@ -820,6 +884,8 @@ export function createGateHandlers(ctx: GateCtx) {
     // seen via heartbeat rows above are swept too (TASK-011 closed check).
     // TASK-012 P3: thresholds of each entry's own company.
     for (const entry of await getKnownIssues()) {
+      if (isSettled(entry.issueId)) continue;
+      if (clock() >= deadline) return false;
       const thresholds: GateThresholds = (await getConfig(entry.companyId)).thresholds;
       const stages = await getStages(entry.issueId);
       const meta = await getMeta(entry.issueId);
@@ -849,6 +915,7 @@ export function createGateHandlers(ctx: GateCtx) {
         );
       }
     }
+    return true;
   }
 
   // -------------------------------------------------------------------------
@@ -871,6 +938,26 @@ export function createGateHandlers(ctx: GateCtx) {
     return [...ids];
   }
 
+  /** Issues in work, from a short list instead of one read per known issue. */
+  async function openIssueIds(companyId: string): Promise<string[]> {
+    const ids: string[] = [];
+    try {
+      for (let offset = 0; offset < MAX_KNOWN_ISSUES; offset += OPEN_PAGE) {
+        // The host accepts comma-separated statuses; the SDK type names only one.
+        const status = OPEN_STATUSES as "todo";
+        const page = await ctx.issues.list({ companyId, status, limit: OPEN_PAGE, offset });
+        for (const issue of page) ids.push(issue.id);
+        if (page.length < OPEN_PAGE) break;
+      }
+    } catch (err) {
+      ctx.logger.warn("owner-gate: open issue list failed", {
+        companyId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return ids;
+  }
+
   async function handleApiRequest(input: GateApiRequestInput): Promise<GateApiResponse> {
     const at = nowIso();
     try {
@@ -878,11 +965,22 @@ export function createGateHandlers(ctx: GateCtx) {
         case "overdue": {
           const companyId = input.companyId;
           if (!companyId) return { status: 400, body: { error: "Unable to resolve company" } };
+          const deadline = clock() + OVERDUE_BUDGET_MS;
           if (reconcileMissed) await handleJob();
           const config = await getConfig(companyId);
           const body: Array<{ issueId: string; stage: GateStage; overdueMin: number; owner: string }> = [];
           const statusCache: IssueStatusCache = new Map();
-          for (const issueId of await companyIssueIds(companyId)) {
+          // Open issues always get checked; the rest only while time is left.
+          const open = new Set(await openIssueIds(companyId));
+          open.forEach(unsettle);
+          for (const issueId of new Set([...open, ...(await companyIssueIds(companyId))])) {
+            if (!open.has(issueId)) {
+              if (isSettled(issueId)) continue;
+              if (clock() >= deadline) {
+                ctx.logger.info("owner-gate: closed issues left for the next overdue request");
+                break;
+              }
+            }
             const stages = await getStages(issueId);
             const meta = await getMeta(issueId);
             const checked = await reconcileClosedIssue(
@@ -910,7 +1008,7 @@ export function createGateHandlers(ctx: GateCtx) {
           for (const issueId of await companyIssueIds(companyId)) {
             // Backfill issueId on traps recorded before TASK-010.
             all.push(
-              ...(await getTraps(issueId)).map((t) => ({
+              ...(await getTrapsCached(issueId)).map((t) => ({
                 ...t,
                 issueId: t.issueId ?? issueId,
               })),
