@@ -1,3 +1,4 @@
+import { readOwedDirectResponsePublication } from "./direct-response-publication.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE } from "../execution-workspace-policy.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
@@ -2893,6 +2894,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           issueCommentRetryQueuedAt: null,
         });
       }
+      return { outcome: "not_applicable" as const, queuedRun: null };
+    }
+
+    // The reply exists and its publication is being retried. Waking the agent
+    // to write it again would post it twice.
+    if (!presentationDecision && readOwedDirectResponsePublication(run.resultJson)) {
       return { outcome: "not_applicable" as const, queuedRun: null };
     }
 

@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_owed_direct_response_idx" ON "heartbeat_runs" USING btree ("id") WHERE "heartbeat_runs"."result_json" #>> '{directResponsePublication,state}' in ('pending', 'retrying');

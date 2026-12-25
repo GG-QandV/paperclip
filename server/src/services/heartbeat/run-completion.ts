@@ -1,3 +1,5 @@
+import { DIRECT_RESPONSE_PUBLICATION_KEY, notifyDirectResponsePublication, pendingDirectResponsePublication,
+  readOwedDirectResponsePublication, recordDirectResponsePublicationFailure } from "./direct-response-publication.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -595,7 +597,8 @@ export async function recordRunPresentationDecision(db: Db, input: {
   await db.transaction(async tx => {
     await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.runId, issueId: input.issueId });
     await tx.update(heartbeatRuns).set({
-      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision })}::jsonb
+      resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - ${DIRECT_RESPONSE_PUBLICATION_KEY}::text)
+        || ${JSON.stringify({ presentationDecision: input.decision })}::jsonb
         || ${typeof input.decision.commentId === "string" ? settledResponsePublicationSql() : sql`'{}'::jsonb`}`,
       updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, input.runId));
@@ -640,6 +643,185 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     failedProcessRunCancellations,
     pluginWorkerManager,
   } = dependencies;
+
+  /** Publish the run's final reply on its task and record the presentation decision. */
+  async function presentRunResponse(input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    agent: CompleteHeartbeatRunInput["agent"];
+    issueId: CompleteHeartbeatRunInput["issueId"];
+    issueRef: CompleteHeartbeatRunInput["issueRef"];
+    issueContext: Parameters<typeof isConversation>[0];
+    persistedResultJson: Record<string, unknown> | null;
+    nativeFinalization: boolean;
+    skipRunIssueComment: boolean;
+  }): Promise<RunPresentationDecision> {
+    const { run: livenessRun, agent, issueId, issueRef, issueContext, persistedResultJson,
+      nativeFinalization, skipRunIssueComment } = input;
+      const existingRunComment = issueId
+        ? await measureRunPhase("response.resolve", () => findRunIssueComment(
+            livenessRun.id,
+            livenessRun.companyId,
+            issueId,
+            persistedResultJson,
+          ))
+        : null;
+      const finalAgentMessage =
+        await measureRunPhase("response.resolve", () => findLatestCompletedFinalAgentMessage(
+          livenessRun.id,
+          livenessRun.companyId,
+        ));
+      const externalChatPresentationCandidate = isChatOriginPublicationCandidate(livenessRun.contextSnapshot);
+      const externalChatPresentationAuthorization =
+        issueId && externalChatPresentationCandidate
+          ? await measureRunPhase("response.authorize", () => resolveChatRunPresentationAuthorizationReason(db, {
+              companyId: livenessRun.companyId,
+              issueId,
+              runId: livenessRun.id,
+            }))
+          : null;
+      const externalChatPresentationContext = isExternalChatPresentationContext(
+        livenessRun.contextSnapshot,
+        externalChatPresentationAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
+      );
+      const resolved = resolveHeartbeatRunResponse({
+        resultJson: persistedResultJson,
+        interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
+          await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })),
+        conversationTurnFinished: Boolean(issueId) && isConversation(issueContext) && livenessRun.status === "succeeded"
+          && await measureRunPhase("response.resolve", () => conversationTurnPresentsAnswer({
+            db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
+            finalizationPhase: persistedResultJson?.finalizationPhase,
+            finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
+          })),
+        boardResponseTurnFinished: Boolean(issueId) && !isConversation(issueContext) && !externalChatPresentationContext && livenessRun.status === "succeeded"
+          && await measureRunPhase("response.resolve", () => boardResponseWaitPresentsAnswer({
+            db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
+            agentId: livenessRun.agentId,
+            finalizationPhase: persistedResultJson?.finalizationPhase,
+            finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
+          })),
+        nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
+        existingComment: existingRunComment,
+        finalAgentMessage,
+        preferFinalResponseOverExistingComment:
+          externalChatPresentationContext,
+        externalChatReviewResponseSummaryAuthorized:
+          persistedResultJson?.finalizationReasonCode ===
+            "governed_response_waiting" &&
+          externalChatPresentationAuthorization ===
+            CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
+        externalChatResponseWakeSummaryAuthorized:
+          nativeFinalization &&
+          externalChatPresentationAuthorization ===
+            CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
+      });
+      let presentationDecision: RunPresentationDecision =
+        resolved.decision;
+
+      if (
+        issueId &&
+        !skipRunIssueComment &&
+        presentationDecision.commentAction === "create" &&
+        resolved.text
+      ) {
+        // The presentation resolver exposes only the final assistant
+        // surface selected from completed final messages or accepted
+        // semantic results. For an exactly bound external-chat run,
+        // authorize that narrow presentation as the provider reply;
+        // ordinary internal runs retain the private default.
+        const presentationAuthorizationReason =
+          await measureRunPhase("response.authorize", () => resolveChatRunPresentationAuthorizationReason(db, {
+            companyId: livenessRun.companyId,
+            issueId,
+            runId: livenessRun.id,
+          }));
+        const comment = await measureRunPhase("response.add_comment", () => issuesSvc.addComment(
+          issueId!,
+          resolved.text!,
+          { agentId: agent.id, runId: livenessRun.id },
+          { authorizationReason: presentationAuthorizationReason, completionReply: true },
+        ));
+        await persistValidFencedSchemaBlocksOnComment(
+          db,
+          livenessRun.companyId,
+          comment.id,
+          resolved.text!,
+        );
+        presentationDecision = {
+          ...presentationDecision,
+          commentId: comment.id,
+          reasonCodes: [
+            ...presentationDecision.reasonCodes,
+            "resolved_response_materialized",
+          ],
+        };
+        await measureRunPhase("response.activity", () => logActivity(db, {
+          companyId: livenessRun.companyId,
+          actorType: "agent",
+          actorId: agent.id,
+          agentId: agent.id,
+          runId: livenessRun.id,
+          issueId,
+          action: "issue.comment_added",
+          entityType: "issue",
+          entityId: issueId,
+          details: {
+            commentId: comment.id,
+            bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
+              ? LOW_TRUST_QUARANTINED_BODY
+              : comment.body.slice(0, 120),
+            identifier: issueRef?.identifier ?? null,
+            issueTitle: issueRef?.title ?? null,
+            authorizationReason: presentationAuthorizationReason,
+            source: "run_presentation_resolver",
+            presentationSource: presentationDecision.chosenSource,
+          },
+        }));
+      } else if (presentationDecision.commentAction === "create") {
+        presentationDecision = {
+          ...presentationDecision,
+          commentAction: "none",
+          reasonCodes: [
+            ...presentationDecision.reasonCodes,
+            skipRunIssueComment
+              ? "issue_comment_suppressed"
+              : "run_has_no_issue",
+          ],
+        };
+      }
+
+      await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,
+        runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision });
+      await appendRunEvent(livenessRun, {
+        eventType: "run.presentation.resolved",
+        stream: "system",
+        level: "info",
+        message: "run presentation resolved",
+        payload: { presentationDecision },
+      });
+      return presentationDecision;
+  }
+
+  /** Retry a reply that is still owed, using only what the run saved. */
+  async function republishRunResponse(runId: string) {
+    const run = await getRun(runId);
+    if (!run || !readOwedDirectResponsePublication(run.resultJson)) return;
+    const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+    const agent = await getAgent(run.agentId);
+    const [issue] = issueId
+      ? await db.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)))
+      : [];
+    if (!issueId || !agent || !issue) throw new Error("direct_response_publication_target_missing");
+    const decision = await presentRunResponse({
+      run, agent, issueId, issueRef: issue, issueContext: issue, persistedResultJson: run.resultJson,
+      nativeFinalization: false, skipRunIssueComment: false,
+    });
+    if (typeof decision.commentId === "string") {
+      await db.update(heartbeatRuns).set({
+        issueCommentStatus: "satisfied", issueCommentSatisfiedByCommentId: decision.commentId, updatedAt: new Date(),
+      }).where(eq(heartbeatRuns.id, run.id));
+    }
+  }
 
   async function completeRun(input: CompleteHeartbeatRunInput) {
     const { run, agent, issueId, issueRef, signal, output, session, readFailureReportSecrets, adapterResult, sessionCodec, taskSessionForRun, sessionCompaction,
@@ -926,6 +1108,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       logSha256: logSummary?.sha256,
       logCompressed: logSummary?.compressed ?? false,
     };
+    const owesDirectResponse = outcome === "succeeded" && Boolean(issueId) && !adapterResult.nativeFinalization &&
+      run.runtimeMode !== "native" && !isConversation(issueContext) &&
+      parseObject(run.contextSnapshot).skipIssueComment !== true && !isChatOriginPublicationCandidate(run.contextSnapshot);
+    if (owesDirectResponse) {
+      // Saved with the terminal status, so no crash window can lose the reply.
+      finalRunPatch.resultJson = { ...persistedResultJson,
+        [DIRECT_RESPONSE_PUBLICATION_KEY]: pendingDirectResponsePublication() };
+    }
     const deferFailedStatusBroadcast = outcome === "failed";
     const persistedRunWrite = await measureRunPhase("completion.terminal_write", () =>
       deferFailedStatusBroadcast
@@ -1000,6 +1190,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         );
         return;
       }
+    }
+    if (persistedRun && owesDirectResponse) {
+      await notifyDirectResponsePublication(db, { companyId: run.companyId, runId: run.id })
+        .catch((err) => logger.warn({ err, runId: run.id }, "final reply recovery not yet scheduled"));
     }
     if (persistedRun) {
       if (exhaustedAiProviderPluginKey) {
@@ -1078,150 +1272,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
       try {
-        const existingRunComment = issueId
-          ? await measureRunPhase("response.resolve", () => findRunIssueComment(
-              livenessRun.id,
-              livenessRun.companyId,
-              issueId,
-              persistedResultJson,
-            ))
-          : null;
-        const finalAgentMessage =
-          await measureRunPhase("response.resolve", () => findLatestCompletedFinalAgentMessage(
-            livenessRun.id,
-            livenessRun.companyId,
-          ));
-        const externalChatPresentationCandidate = isChatOriginPublicationCandidate(livenessRun.contextSnapshot);
-        const externalChatPresentationAuthorization =
-          issueId && externalChatPresentationCandidate
-            ? await measureRunPhase("response.authorize", () => resolveChatRunPresentationAuthorizationReason(db, {
-                companyId: livenessRun.companyId,
-                issueId,
-                runId: livenessRun.id,
-              }))
-            : null;
-        const externalChatPresentationContext = isExternalChatPresentationContext(
-          livenessRun.contextSnapshot,
-          externalChatPresentationAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
-        );
-        const resolved = resolveHeartbeatRunResponse({
-          resultJson: persistedResultJson,
-          interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
-            await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })),
-          conversationTurnFinished: Boolean(issueId) && isConversation(issueContext) && livenessRun.status === "succeeded"
-            && await measureRunPhase("response.resolve", () => conversationTurnPresentsAnswer({
-              db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
-              finalizationPhase: persistedResultJson?.finalizationPhase,
-              finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
-            })),
-          boardResponseTurnFinished: Boolean(issueId) && !isConversation(issueContext) && !externalChatPresentationContext && livenessRun.status === "succeeded"
-            && await measureRunPhase("response.resolve", () => boardResponseWaitPresentsAnswer({
-              db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
-              agentId: livenessRun.agentId,
-              finalizationPhase: persistedResultJson?.finalizationPhase,
-              finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
-            })),
-          nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
-          existingComment: existingRunComment,
-          finalAgentMessage,
-          preferFinalResponseOverExistingComment:
-            externalChatPresentationContext,
-          externalChatReviewResponseSummaryAuthorized:
-            persistedResultJson?.finalizationReasonCode ===
-              "governed_response_waiting" &&
-            externalChatPresentationAuthorization ===
-              CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
-          externalChatResponseWakeSummaryAuthorized:
-            Boolean(adapterResult.nativeFinalization) &&
-            externalChatPresentationAuthorization ===
-              CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
+        resolvedPresentationDecision = await presentRunResponse({
+          run: livenessRun, agent, issueId, issueRef, issueContext, persistedResultJson,
+          nativeFinalization: Boolean(adapterResult.nativeFinalization), skipRunIssueComment,
         });
-        let presentationDecision: RunPresentationDecision =
-          resolved.decision;
-
-        if (
-          issueId &&
-          !skipRunIssueComment &&
-          presentationDecision.commentAction === "create" &&
-          resolved.text
-        ) {
-          // The presentation resolver exposes only the final assistant
-          // surface selected from completed final messages or accepted
-          // semantic results. For an exactly bound external-chat run,
-          // authorize that narrow presentation as the provider reply;
-          // ordinary internal runs retain the private default.
-          const presentationAuthorizationReason =
-            await measureRunPhase("response.authorize", () => resolveChatRunPresentationAuthorizationReason(db, {
-              companyId: livenessRun.companyId,
-              issueId,
-              runId: livenessRun.id,
-            }));
-          const comment = await measureRunPhase("response.add_comment", () => issuesSvc.addComment(
-            issueId!,
-            resolved.text!,
-            { agentId: agent.id, runId: livenessRun.id },
-            { authorizationReason: presentationAuthorizationReason, completionReply: true },
-          ));
-          await persistValidFencedSchemaBlocksOnComment(
-            db,
-            livenessRun.companyId,
-            comment.id,
-            resolved.text!,
-          );
-          presentationDecision = {
-            ...presentationDecision,
-            commentId: comment.id,
-            reasonCodes: [
-              ...presentationDecision.reasonCodes,
-              "resolved_response_materialized",
-            ],
-          };
-          await measureRunPhase("response.activity", () => logActivity(db, {
-            companyId: livenessRun.companyId,
-            actorType: "agent",
-            actorId: agent.id,
-            agentId: agent.id,
-            runId: livenessRun.id,
-            issueId,
-            action: "issue.comment_added",
-            entityType: "issue",
-            entityId: issueId,
-            details: {
-              commentId: comment.id,
-              bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
-                ? LOW_TRUST_QUARANTINED_BODY
-                : comment.body.slice(0, 120),
-              identifier: issueRef?.identifier ?? null,
-              issueTitle: issueRef?.title ?? null,
-              authorizationReason: presentationAuthorizationReason,
-              source: "run_presentation_resolver",
-              presentationSource: presentationDecision.chosenSource,
-            },
-          }));
-        } else if (presentationDecision.commentAction === "create") {
-          presentationDecision = {
-            ...presentationDecision,
-            commentAction: "none",
-            reasonCodes: [
-              ...presentationDecision.reasonCodes,
-              skipRunIssueComment
-                ? "issue_comment_suppressed"
-                : "run_has_no_issue",
-            ],
-          };
-        }
-
-        await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,
-          runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision });
-        await appendRunEvent(livenessRun, {
-          eventType: "run.presentation.resolved",
-          stream: "system",
-          level: "info",
-          message: "run presentation resolved",
-          payload: { presentationDecision },
-        });
-        resolvedPresentationDecision = presentationDecision;
       } catch (err) {
+        logger.warn({ err, runId: livenessRun.id, issueId }, "failed to resolve run presentation");
+        if (issueId && readOwedDirectResponsePublication(livenessRun.resultJson)) {
+          // The receipt saved with the terminal status keeps the reply owed
+          // even when this bookkeeping write fails too.
+          await recordDirectResponsePublicationFailure(db,
+            { companyId: livenessRun.companyId, runId: livenessRun.id, issueId, error: err })
+            .then(() => notifyDirectResponsePublication(db, { companyId: livenessRun.companyId, runId: livenessRun.id }))
+            .catch((recordError) => logger.warn({ err: recordError, runId: livenessRun.id }, "final reply retry not yet recorded"));
+        }
         await onLog(
           "stderr",
           `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
@@ -2767,5 +2831,5 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
   }
 
-  return { completeRun, failRun, failRunSetup };
+  return { completeRun, failRun, failRunSetup, republishRunResponse };
 }
