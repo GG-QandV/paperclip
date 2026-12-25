@@ -12,6 +12,7 @@ import {
   heartbeatRuns,
   heartbeatRunEvents,
   issues,
+  issueComments,
   nativeRunFinalizations,
   nativeRunResults,
   workAssessments,
@@ -1186,6 +1187,42 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
       { level: "info", payload: { reason: "restore_unsafe_archive" } },
     ]);
     expect(JSON.stringify(events)).not.toContain("/private/tool");
+  });
+
+  it("AUDIT-F2 defect: an omitted export must be visible on the task", async () => {
+    const fixture = await seedNativeRun();
+    await db.update(completionContracts).set({ risk: "low", completionAuthority: "agent_claim_policy" })
+      .where(eq(completionContracts.id, fixture.contractId));
+    await driveToCompleteResult(fixture, CONTROL_PLANE_CONFORMANCE_TERMINAL, {
+      ...CONTROL_PLANE_CONFORMANCE_RESULT,
+      completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim!, contractRevision: "telemetry-v1" },
+    });
+    const [original] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, fixture.runId));
+    const restore = vi.fn(async () => {
+      throw new Error("Daytona syncOut refusing tarball link whose target escapes the extraction dir: tools/pnpm -> /private/tool");
+    });
+    const assertOwnership = vi.fn(async () => {});
+    await restoreNativeWorkspaceBestEffort({ db, runId: fixture.runId, restore, assertOwnership });
+    const outcome = await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true, preserveProviderAttempt: true });
+    expect(outcome.phase).toBe("committed");
+    expect(restore).toHaveBeenCalledOnce();
+    expect(assertOwnership).toHaveBeenCalledOnce();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+    expect(run).toMatchObject({ status: "succeeded", error: null, errorCode: null });
+    expect(issue.status).toBe("done");
+    const results = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, fixture.runId));
+    expect(results).toEqual([original]);
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId));
+    expect(actions).toEqual([]);
+    const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, fixture.runId));
+    expect(events.filter(event => event.eventType === "workspace_export_omitted")).toMatchObject([
+      { level: "info", payload: { reason: "restore_unsafe_archive" } },
+    ]);
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, fixture.issueId));
+    console.log("F2:", JSON.stringify({ run: run.status, issue: issue.status, comments: comments.map((c) => c.body.slice(0, 80)),
+      events: events.filter((e) => e.eventType === "workspace_export_omitted").map((e) => e.level) }));
+    expect(comments.filter((c) => /export|workspace/i.test(c.body))).not.toHaveLength(0);
   });
 
   it.each(["active", "resolved", "missing"])("automatically completes a legacy unsafe result with a %s repair action and no sandbox", async actionState => {
