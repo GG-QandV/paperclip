@@ -2077,6 +2077,8 @@ async function startServerWithDatabaseTeardown(
       () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
       await pass("NativeReviewResponse", () => heartbeat.registerNativeReviewResponseWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+      await pass("DirectResponsePublication", () => heartbeat.registerDirectResponsePublicationWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
       await pass("NativeResponsePresentation", async () => {
         const worker = heartbeat.registerNativeResponsePresentationWork(deliveryWork,
           () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());

@@ -146,6 +146,10 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.nativeIssueId, table.id)
       .where(sql`${table.runtimeMode} = 'native' AND ${table.status} = 'succeeded' AND ${table.finishedAt} is not null AND ${table.nativeIssueId} is not null AND jsonb_typeof(${table.resultJson} #> '{presentationDecision,commentId}') is distinct from 'string' AND coalesce(${table.resultJson} #> '{presentationDecision,commentAction}', '"create"'::jsonb) = '"create"'::jsonb AND ${table.resultJson} #>> '{responsePublication,state}' is distinct from 'failed' AND ${table.contextSnapshot}->'skipIssueComment' is distinct from 'true'::jsonb`)
       .concurrently(),
+    owedDirectResponseIdx: index("heartbeat_runs_owed_direct_response_idx")
+      .on(table.id)
+      .where(sql`${table.resultJson} #>> '{directResponsePublication,state}' in ('pending', 'retrying')`)
+      .concurrently(),
     cancelledWorkspacePreservationIdx: index("heartbeat_runs_cancelled_workspace_preservation_idx").on(table.id, table.companyId)
       .where(sql`${table.runtimeMode} = 'native' AND ${table.status} = 'cancelled'
         AND ${table.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'

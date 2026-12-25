@@ -52,6 +52,7 @@ export const DELIVERY_QUEUES = {
   nativeStatusReassessment: "native-status-reassessment",
   nativeReviewResponse: "native-review-response",
   nativeResponsePresentation: "native-response-presentation",
+  directResponsePublication: "direct-response-publication",
   nativePendingEffects: "native-pending-effects",
   unsafeWorkspaceExportRecovery: "unsafe-workspace-export-recovery",
   automaticCompletionReviews: "automatic-completion-reviews",
