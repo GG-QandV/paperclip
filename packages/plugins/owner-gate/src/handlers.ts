@@ -249,7 +249,13 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
     // Idempotent per (kind, runId): repeated events/jobs must not duplicate.
     if (
       trap.runId &&
-      traps.some((t) => t.kind === trap.kind && t.runId === trap.runId && t.detail === trap.detail)
+      traps.some(
+        (t) =>
+          t.kind === trap.kind &&
+          t.runId === trap.runId &&
+          // The run-end event and the reconcile word the same missing report differently.
+          (trap.kind === "no_report" || t.detail === trap.detail),
+      )
     ) {
       return false;
     }

@@ -722,6 +722,60 @@ describe("reconcile survives the host's rules for job calls", () => {
   });
 });
 
+describe("one no_report per run", () => {
+  const START = "2026-12-20T09:00:00.000Z";
+  const END = "2026-12-20T09:10:00.000Z";
+  const row = (id: string) => ({
+    id,
+    company_id: COMPANY,
+    agent_id: EXECUTOR,
+    status: "succeeded",
+    started_at: new Date(START),
+    finished_at: new Date(END),
+    context_snapshot: { issueId: ISSUE },
+  });
+  const finished = (runId: string) =>
+    event("agent.run.finished", END, { runId, issueId: ISSUE, agentId: EXECUTOR, status: "succeeded", startedAt: START });
+  const noReportRuns = (fake: ReturnType<typeof makeFakeCtx>) =>
+    fake.traps().filter((t) => t.kind === "no_report").map((t) => t.runId);
+
+  it.each(["event first", "reconcile first"])("%s: the other one adds nothing", async (order) => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    fake.setDbRows([row("run-a")]);
+    const handlers = createGateHandlers(fake.ctx);
+    const steps = [() => handlers.handleEvent(finished("run-a")), () => handlers.handleJob()];
+    if (order === "reconcile first") steps.reverse();
+    for (const step of steps) {
+      await step();
+      expect(noReportRuns(fake)).toEqual(["run-a"]);
+    }
+  });
+
+  it("another run of the same issue gets its own (negative control)", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    fake.setDbRows([row("run-a"), row("run-b")]);
+    const handlers = createGateHandlers(fake.ctx);
+    await handlers.handleEvent(finished("run-a"));
+    await handlers.handleJob();
+    expect(noReportRuns(fake)).toEqual(["run-a", "run-b"]);
+  });
+
+  it("different contract violations of one run are still both kept (negative control)", async () => {
+    const fake = makeFakeCtx();
+    fake.putIssue();
+    const handlers = createGateHandlers(fake.ctx);
+    const details = new Set<string>();
+    for (const [i, completion] of ["80", "bad"].entries()) {
+      fake.putReport(VALID_REPORT.replace("completion: 100", `completion: ${completion}`), `2026-12-20T09:0${i + 1}:00.000Z`);
+      await handlers.handleEvent(finished("run-a"));
+    }
+    for (const t of fake.traps()) if (t.kind === "report_contract" && t.runId === "run-a") details.add(t.detail);
+    expect(details.size).toBe(2);
+  });
+});
+
 describe("no false traps when events were lost", () => {
   const run = {
     id: "run-11",
