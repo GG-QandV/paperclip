@@ -147,6 +147,23 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
   /** Traps of settled issues, so that GET traps does not read them every time. */
   const settledTraps = new Map<string, Trap[]>();
   let trapWrites = 0;
+  /** Last pending trap write per issue. See withTrapLock. */
+  const trapLocks = new Map<string, Promise<unknown>>();
+
+  /**
+   * Traps are one stored list per issue, read and then written back. Events and
+   * the reconcile run concurrently, so without a queue one write drops the other.
+   */
+  async function withTrapLock<T>(issueId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = trapLocks.get(issueId) ?? Promise.resolve();
+    const current = previous.then(fn, fn);
+    trapLocks.set(issueId, current);
+    try {
+      return await current;
+    } finally {
+      if (trapLocks.get(issueId) === current) trapLocks.delete(issueId);
+    }
+  }
 
   function isSettled(issueId: string): boolean {
     const at = settled.get(issueId);
@@ -242,6 +259,27 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
     trap: Trap,
     options?: { comment?: boolean },
   ): Promise<boolean> {
+    const result = await withTrapLock(issueId, () => storeTrap(issueId, companyId, trap, options));
+    // Outside the lock: a slow comment must not hold up the issue's other traps.
+    if (result.comment) {
+      try {
+        await ctx.issues.createComment(issueId, `owner-gate trap \`${trap.kind}\`: ${trap.detail}`, companyId);
+      } catch (err) {
+        ctx.logger.warn(`owner-gate: failed to comment trap ${trap.kind} on ${issueId}`, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return result.stored;
+  }
+
+  /** Call only through recordTrap, which holds the issue's trap lock. */
+  async function storeTrap(
+    issueId: string,
+    companyId: string,
+    trap: Trap,
+    options?: { comment?: boolean },
+  ): Promise<{ stored: boolean; comment: boolean }> {
     // Every persisted trap carries its issueId (TASK-010).
     const trapWithIssue: Trap = { ...trap, issueId: trap.issueId ?? issueId };
     trap = trapWithIssue;
@@ -257,7 +295,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
           (trap.kind === "no_report" || t.detail === trap.detail),
       )
     ) {
-      return false;
+      return { stored: false, comment: false };
     }
     // Traps without a runId (stage_auth_denied, overdue, handoff_*, plugin_error)
     // dedup on (kind, detail) so a flooding caller cannot evict real traps.
@@ -265,7 +303,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
       !trap.runId &&
       traps.some((t) => t.kind === trap.kind && !t.runId && t.detail === trap.detail)
     ) {
-      return false;
+      return { stored: false, comment: false };
     }
     // Overdue detail embeds a growing minute count; dedup on (stage, sinceStage).
     if (
@@ -278,7 +316,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
           (!trap.eventAt || Date.parse(t.at) >= Date.parse(trap.eventAt)),
       )
     ) {
-      return false;
+      return { stored: false, comment: false };
     }
     await ctx.state.set(issueState(issueId, TRAPS_KEY), appendTrap(traps, trap));
     trapWrites++;
@@ -299,20 +337,10 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
           ...commentedRaw,
           [dedupKey]: [...sent],
         });
-        try {
-          await ctx.issues.createComment(
-            issueId,
-            `owner-gate trap \`${trap.kind}\`: ${trap.detail}`,
-            companyId,
-          );
-        } catch (err) {
-          ctx.logger.warn(`owner-gate: failed to comment trap ${trap.kind} on ${issueId}`, {
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
+        return { stored: true, comment: true };
       }
     }
-    return true;
+    return { stored: true, comment: false };
   }
 
   async function applyStageToIssue(

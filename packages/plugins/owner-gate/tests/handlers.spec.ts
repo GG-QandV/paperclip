@@ -752,6 +752,46 @@ describe("one no_report per run", () => {
     }
   });
 
+  describe("at the same time", () => {
+    /** Holds every trap read, so that concurrent writers all see the same old value. */
+    const slowTrapReads = () => {
+      const fake = makeFakeCtx();
+      fake.putIssue();
+      const get = fake.ctx.state.get.bind(fake.ctx.state);
+      fake.ctx.state.get = (async (input: Parameters<typeof get>[0]) => {
+        const value = await get(input);
+        if (input.stateKey === "gate.traps") await new Promise((resolve) => setTimeout(resolve, 20));
+        return value;
+      }) as typeof fake.ctx.state.get;
+      return { fake, handlers: createGateHandlers(fake.ctx) };
+    };
+
+    it("one event delivered twice adds one trap and one comment", async () => {
+      const { fake, handlers } = slowTrapReads();
+      await Promise.all([handlers.handleEvent(finished("run-a")), handlers.handleEvent(finished("run-a"))]);
+      expect(noReportRuns(fake)).toEqual(["run-a"]);
+      expect(fake.comments.filter((c) => c.body.includes("no_report"))).toHaveLength(1);
+    });
+
+    it("two runs of one issue both keep their trap", async () => {
+      const { fake, handlers } = slowTrapReads();
+      await Promise.all([handlers.handleEvent(finished("run-a")), handlers.handleEvent(finished("run-b"))]);
+      expect(noReportRuns(fake).sort()).toEqual(["run-a", "run-b"]);
+    });
+
+    it("a failed trap write does not block the next one", async () => {
+      const { fake, handlers } = slowTrapReads();
+      const set = fake.ctx.state.set.bind(fake.ctx.state);
+      let failures = 1;
+      fake.ctx.state.set = (async (input: Parameters<typeof set>[0], value: unknown) => {
+        if (input.stateKey === "gate.traps" && failures-- > 0) throw new Error("state refused");
+        return set(input, value);
+      }) as typeof fake.ctx.state.set;
+      await Promise.allSettled([handlers.handleEvent(finished("run-a")), handlers.handleEvent(finished("run-b"))]);
+      expect(noReportRuns(fake)).toContain("run-b");
+    });
+  });
+
   it("another run of the same issue gets its own (negative control)", async () => {
     const fake = makeFakeCtx();
     fake.putIssue();
