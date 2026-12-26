@@ -23,6 +23,22 @@ Read the doc that matches your change before you start:
 | An Apps catalog connection | `doc/connections/CONNECTOR-PLAYBOOK.md` (the canonical connection authoring runbook) |
 | Anything under `ui/` | `DESIGN.md` |
 
+### Ladder audit (mandatory for every agent)
+
+Any check, audit, review, acceptance, and any work with more than one step goes
+through [`.ladder/audit-ladder.md`](.ladder/audit-ladder.md), steps L0–L11. This
+covers every agent and model, including subagents.
+
+1. Load the file before you start. Apply it before you deliver a multi-step plan,
+   spec, or agent task, and before you execute, merge, or push a multi-step change.
+2. Back every step with a source: `file:line`, command output, or a test.
+3. Check each affected bug class separately. At least one check must be seen to
+   fail on a known-bad input.
+4. Fix confirmed findings within the authorized scope and recheck them.
+5. Report the verdict, L0–L11 status, evidence, and what was not verified.
+
+Work without this audit is not accepted.
+
 ### Scoped repository rules
 
 `rules/*.mdc` holds the architecture rules that reviewers apply to a pull
