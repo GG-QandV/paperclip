@@ -107,6 +107,39 @@ describe("runDatabaseBackup", () => {
     }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
+  it("restores a JavaScript backup whose text holds Unicode line separators, and reports the fallback", async () => {
+    const sourceUrl = await createTempDatabase();
+    const targetUrl = await createSiblingDatabase(sourceUrl, "separator_target");
+    const text = "one\u2028two\u2029three\r\nfour\nпять";
+    const missing = path.join(createTempDir("paperclip-no-tools-"), "missing");
+    const saved = [process.env.PAPERCLIP_PG_DUMP_PATH, process.env.PAPERCLIP_PSQL_PATH];
+    process.env.PAPERCLIP_PG_DUMP_PATH = process.env.PAPERCLIP_PSQL_PATH = missing;
+    const source = postgres(sourceUrl, { max: 1 });
+    const target = postgres(targetUrl, { max: 1 });
+    try {
+      await source`CREATE TABLE separator_probe (value text NOT NULL)`;
+      await source`INSERT INTO separator_probe VALUES (${text})`;
+      const reasons: string[] = [];
+      const backup = await runDatabaseBackup({
+        connectionString: sourceUrl,
+        backupDir: createTempDir("paperclip-separator-backup-"),
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 2 },
+        onPgDumpUnavailable: (reason) => reasons.push(reason),
+      });
+      expect(reasons).toHaveLength(1);
+      await runDatabaseRestore({ connectionString: targetUrl, backupFile: backup.backupFile });
+      const [row] = await target`SELECT value FROM separator_probe`;
+      expect(row.value).toBe(text);
+    } finally {
+      for (const [index, name] of ["PAPERCLIP_PG_DUMP_PATH", "PAPERCLIP_PSQL_PATH"].entries()) {
+        if (saved[index] === undefined) delete process.env[name];
+        else process.env[name] = saved[index];
+      }
+      await source.end();
+      await target.end();
+    }
+  }, 60_000);
+
   it("preserves identity generation, sequence options and progress in JavaScript backups", async () => {
     const source = await createTempDatabase();
     const target = await createSiblingDatabase(source, "identity_restore_target");

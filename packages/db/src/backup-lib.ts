@@ -1,7 +1,6 @@
 import { connectPostgres } from "./postgres-connection.js";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { open as openFile } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
@@ -30,6 +29,11 @@ export type RunDatabaseBackupOptions = {
   excludeTables?: string[];
   nullifyColumns?: Record<string, string[]>;
   backupEngine?: "auto" | "pg_dump" | "javascript";
+  /**
+   * Called when "auto" could not use pg_dump. The JavaScript engine then runs
+   * inside the calling process and omits CHECK constraints.
+   */
+  onPgDumpUnavailable?: (reason: string) => void;
   /** Optional durability gate. A rejected archive must not prune history. */
   verifyBeforePrune?: (backupFile: string) => Promise<void>;
 };
@@ -415,10 +419,6 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
   const raw = createReadStream(backupFile);
   const stream = backupFile.endsWith(".gz") ? raw.pipe(createGunzip()) : raw;
   stream.setEncoding("utf8");
-  const reader = createInterface({
-    input: stream,
-    crlfDelay: Infinity,
-  });
   let statementLines: string[] = [];
 
   const flushStatement = () => {
@@ -427,24 +427,34 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
     return statement;
   };
 
+  // Split on "\n" only. node:readline also splits on U+2028 and U+2029, which
+  // are ordinary characters inside stored text.
+  let partialLine: string[] = [];
   try {
-    for await (const line of reader) {
-      if (line === STATEMENT_BREAKPOINT) {
-        const statement = flushStatement();
-        if (statement.length > 0) {
-          yield statement;
+    for await (const chunk of stream) {
+      const lines = String(chunk).split("\n");
+      partialLine.push(lines[0]!);
+      for (let index = 1; index < lines.length; index += 1) {
+        const line = partialLine.join("");
+        partialLine = [lines[index]!];
+        if (line === STATEMENT_BREAKPOINT || line === `${STATEMENT_BREAKPOINT}\r`) {
+          const statement = flushStatement();
+          if (statement.length > 0) {
+            yield statement;
+          }
+          continue;
         }
-        continue;
+        statementLines.push(line);
       }
-      statementLines.push(line);
     }
+    const lastLine = partialLine.join("");
+    if (lastLine !== STATEMENT_BREAKPOINT) statementLines.push(lastLine);
 
     const trailingStatement = flushStatement();
     if (trailingStatement.length > 0) {
       yield trailingStatement;
     }
   } finally {
-    reader.close();
     stream.destroy();
     raw.destroy();
   }
@@ -576,6 +586,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           throw error;
         }
         effectiveBackupEngine = "javascript";
+        opts.onPgDumpUnavailable?.(sanitizeRestoreErrorMessage(error));
         sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
         sqlClosed = false;
       }

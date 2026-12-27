@@ -47,6 +47,9 @@ export function createDatabaseBackupOwner(options: {
         retention,
         filenamePrefix: "paperclip",
         verifyBeforePrune: verifyCheckpoint ? verifyIdleDatabaseBackup : undefined,
+        onPgDumpUnavailable: (reason) => options.logger.warn(
+          `pg_dump failed; backing up inside the server process, which is slower and omits CHECK constraints: ${reason}`,
+        ),
       });
       if (verifyCheckpoint) {
         if (trigger !== "idle") await clearIdleBackupWakeRequired(options.backupDir);
