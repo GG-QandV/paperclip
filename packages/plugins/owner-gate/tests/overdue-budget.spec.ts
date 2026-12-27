@@ -19,6 +19,7 @@ function setup(input: { closed: number; runs?: number; msPerCall?: number }) {
   const calls: Record<string, number> = {};
   let time = NOW;
   let refuse = false;
+  let listFails = false;
   let onQuery: (() => Promise<void>) | null = null;
   const call = (name: string) => {
     calls[name] = (calls[name] ?? 0) + 1;
@@ -57,6 +58,7 @@ function setup(input: { closed: number; runs?: number; msPerCall?: number }) {
       get: async (id: string) => (call("issues.get"), issues.get(id) ?? null),
       list: async (q: { status?: string; limit: number; offset: number }) => {
         call("issues.list");
+        if (listFails) throw new Error("list down");
         return [...issues.values()]
           .filter((i) => !q.status || q.status.split(",").includes(i.status))
           .slice(q.offset, q.offset + q.limit);
@@ -88,6 +90,7 @@ function setup(input: { closed: number; runs?: number; msPerCall?: number }) {
   };
   return {
     handlers, state, issues, request, calls,
+    failList: () => void (listFails = true),
     advance: (ms: number) => void (time += ms),
     refuseJob: async () => {
       refuse = true;
@@ -179,8 +182,36 @@ describe("GET traps with settled issues", () => {
     } as unknown as GateApiRequestInput);
     expect(denied.status).toBe(403);
     const { res } = await s.request("traps");
+    // GET overdue records the late open issue itself.
     expect((res.body as Array<{ kind: string; issueId: string }>).map((t) => [t.kind, t.issueId])).toEqual([
+      ["overdue", "open"],
       ["stage_auth_denied", "done-0"],
     ]);
+  });
+});
+
+describe("every issue is seen, however many there are", () => {
+  it("shows a trap of the oldest of 1500 issues", async () => {
+    const s = setup({ closed: 1500 });
+    s.state.set(":gate.knownIssues", []);
+    s.state.set("done-0:gate.traps", [{ kind: "no_report", at: ago(5), detail: "x" }]);
+    s.state.set("done-1499:gate.traps", [{ kind: "no_report", at: ago(4), detail: "x" }]);
+    const { res } = await s.request("traps");
+    expect((res.body as Array<{ issueId: string }>).map((t) => t.issueId)).toEqual(["done-0", "done-1499"]);
+  });
+
+  it("checks each issue once when a missed reconcile is caught up", async () => {
+    const s = setup({ closed: 50 });
+    await s.refuseJob();
+    expect((await s.request("overdue")).delta("issues.get")).toBe(51);
+  });
+
+  it.each(["overdue", "traps"])("GET %s fails instead of answering from a partial list", async (route) => {
+    const s = setup({ closed: 3 });
+    s.failList();
+    const res = await s.handlers.handleApiRequest({
+      routeKey: route, companyId: COMPANY, query: {}, headers: {}, actor: {},
+    } as unknown as GateApiRequestInput);
+    expect(res.status).toBe(503);
   });
 });

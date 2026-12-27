@@ -66,7 +66,6 @@ const META_KEY = "gate.meta";
 const RUNS_KEY = "gate.runs";
 const KNOWN_ISSUES_KEY = "gate.knownIssues";
 const COMMENTED_KEY = "gate.commented";
-const MAX_KNOWN_ISSUES = 1000;
 
 // The host cuts an API request off after 30 s. GET overdue does its optional
 // work (missed reconcile, closed issues) within these limits and carries on
@@ -76,7 +75,10 @@ const OVERDUE_BUDGET_MS = 18_000;
 /** A settled closed issue is read again after this long, in case its events were lost. */
 const SETTLED_TTL_MS = 60 * 60_000;
 const OPEN_STATUSES = "todo,in_progress,in_review,blocked";
-const OPEN_PAGE = 200;
+const ISSUE_PAGE = 200;
+/** The full issue list is read again after this long; events add new issues in between. */
+const ISSUE_INDEX_TTL_MS = 60 * 60_000;
+const TRAP_READS_AT_ONCE = 20;
 const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
 
 function isInvocationScopeError(err: unknown): boolean {
@@ -240,17 +242,67 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
     await ctx.state.set(issueState(issueId, META_KEY), meta);
   }
 
-  async function getKnownIssues(): Promise<KnownIssue[]> {
-    const value = await ctx.state.get({ scopeKind: "instance", stateKey: KNOWN_ISSUES_KEY });
-    return Array.isArray(value) ? (value as KnownIssue[]) : [];
+  /** Every issue of a company, read page by page. In memory: a restart reads it again. */
+  interface IssueIndex {
+    ids: Set<string>;
+    readAt: number | null;
+  }
+  const issueIndexes = new Map<string, IssueIndex>();
+  let companiesSeeded = false;
+
+  function indexOf(companyId: string): IssueIndex {
+    let index = issueIndexes.get(companyId);
+    if (!index) {
+      index = { ids: new Set(), readAt: null };
+      issueIndexes.set(companyId, index);
+    }
+    return index;
   }
 
-  async function registerKnownIssue(issueId: string, companyId: string): Promise<void> {
-    if (!issueId || !companyId) return;
-    const known = await getKnownIssues();
-    if (known.some((k) => k.issueId === issueId)) return;
-    const next = [...known, { issueId, companyId }].slice(-MAX_KNOWN_ISSUES);
-    await ctx.state.set({ scopeKind: "instance", stateKey: KNOWN_ISSUES_KEY }, next);
+  function rememberIssue(issueId: string, companyId: string): void {
+    if (issueId && companyId) indexOf(companyId).ids.add(issueId);
+  }
+
+  /** Companies to reconcile when no request names one. The old registry only seeds them. */
+  async function knownCompanyIds(): Promise<string[]> {
+    if (!companiesSeeded) {
+      const stored = await ctx.state.get({ scopeKind: "instance", stateKey: KNOWN_ISSUES_KEY });
+      for (const entry of Array.isArray(stored) ? (stored as KnownIssue[]) : []) {
+        if (entry.companyId) indexOf(entry.companyId);
+      }
+      companiesSeeded = true;
+    }
+    return [...issueIndexes.keys()];
+  }
+
+  async function listIssueIds(companyId: string, statuses?: string): Promise<string[]> {
+    const ids: string[] = [];
+    for (let offset = 0; ; offset += ISSUE_PAGE) {
+      // The host accepts comma-separated statuses; the SDK type names only one.
+      const page = await ctx.issues.list({
+        companyId,
+        ...(statuses ? { status: statuses as "todo" } : {}),
+        limit: ISSUE_PAGE,
+        offset,
+      });
+      for (const issue of page) ids.push(issue.id);
+      if (page.length < ISSUE_PAGE) return ids;
+    }
+  }
+
+  /** Throws when the list cannot be read: a partial list must not look complete. */
+  async function companyIssueIds(companyId: string): Promise<string[]> {
+    const index = indexOf(companyId);
+    if (index.readAt == null || clock() - index.readAt >= ISSUE_INDEX_TTL_MS) {
+      const startedAt = clock();
+      const before = new Set(index.ids);
+      const listed = new Set(await listIssueIds(companyId));
+      // Drop deleted issues, but keep those an event added during the read.
+      for (const id of before) if (!listed.has(id)) index.ids.delete(id);
+      for (const id of listed) index.ids.add(id);
+      index.readAt = startedAt;
+    }
+    return [...index.ids];
   }
 
   async function recordTrap(
@@ -588,7 +640,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
         case "issue.created": {
           issueId = asString(event.entityId);
           if (!issueId) return;
-          await registerKnownIssue(issueId, companyId);
+          rememberIssue(issueId, companyId);
           await applyStageToIssue(issueId, companyId, "initiated", at, asString(event.actorId) ?? "system");
           // Baseline the task hash when the doc already exists; traps are left
           // to checked_out / explicit task-hash (controller may write task later).
@@ -605,7 +657,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
         case "issue.checked_out": {
           issueId = asString(event.entityId);
           if (!issueId) return;
-          await registerKnownIssue(issueId, companyId);
+          rememberIssue(issueId, companyId);
           await applyStageToIssue(issueId, companyId, "started", at, asString(event.actorId) ?? "executor");
           const runId = asString(payload.runId) ?? undefined;
           await checkTaskDoc(issueId, companyId, at, runId);
@@ -618,7 +670,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
           if (!issueId) return;
           const key = asString(payload.key);
           const runId = asString(payload.runId);
-          await registerKnownIssue(issueId, companyId);
+          rememberIssue(issueId, companyId);
           if (key === "task") {
             const storedRaw = await ctx.state.get(issueState(issueId, TASK_HASH_KEY));
             if (!asRecord(storedRaw).sha256) {
@@ -637,7 +689,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
           const runId = asString(payload.runId) ?? asString(event.entityId);
           issueId = asString(payload.issueId);
           if (!issueId || !runId) return;
-          await registerKnownIssue(issueId, companyId);
+          rememberIssue(issueId, companyId);
           await applyStageToIssue(issueId, companyId, "started", at, asString(payload.agentId) ?? "executor");
           await upsertRun(issueId, runId, { startedAt: at, status: "running" });
           return;
@@ -649,7 +701,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
           const runId = asString(payload.runId) ?? asString(event.entityId);
           issueId = asString(payload.issueId);
           if (!issueId || !runId) return;
-          await registerKnownIssue(issueId, companyId);
+          rememberIssue(issueId, companyId);
           const by = asString(payload.agentId) ?? "executor";
           const run = await upsertRun(issueId, runId, {
             startedAt: asString(payload.startedAt) ?? at,
@@ -708,7 +760,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
           // stages; in_review means we still wait for the controller.
           issueId = asString(event.entityId) ?? asString(payload.issueId);
           if (!issueId) return;
-          await registerKnownIssue(issueId, companyId);
+          rememberIssue(issueId, companyId);
           const changes = asRecord(payload.changes);
           const statusChange = asRecord(changes.status);
           let status =
@@ -755,7 +807,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
           const stage = stageForEvent(event.eventType);
           if (stage && event.entityId) {
             issueId = event.entityId;
-            await registerKnownIssue(issueId, companyId);
+            rememberIssue(issueId, companyId);
             await applyStageToIssue(issueId, companyId, stage, at, asString(event.actorId) ?? "system");
           }
           return;
@@ -792,13 +844,21 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
     if (reconcileMissed) await handleJob();
   }
 
-  async function handleJob(): Promise<void> {
+  /** GET overdue passes scan = false, because it scans its own company right after. */
+  async function handleJob(scan = true): Promise<void> {
     // One pass at a time: events arriving during a pass must not start more.
     if (reconcileRunning) return;
     reconcileRunning = true;
     try {
       // An unfinished pass continues in the next event or overdue request.
-      reconcileMissed = !(await reconcilePass(clock() + RECONCILE_BUDGET_MS));
+      const deadline = clock() + RECONCILE_BUDGET_MS;
+      let complete = await reconcileRuns(deadline);
+      if (scan) {
+        for (const companyId of await knownCompanyIds()) {
+          if (complete) complete = (await scanIssues(companyId, deadline)).complete;
+        }
+      }
+      reconcileMissed = !complete;
     } catch (err) {
       if (isInvocationScopeError(err)) {
         reconcileMissed = true;
@@ -814,13 +874,11 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
   }
 
   /** Returns false when the deadline came before everything was checked. */
-  async function reconcilePass(deadline: number): Promise<boolean> {
+  async function reconcileRuns(deadline: number): Promise<boolean> {
     const at = nowIso();
     // TASK-012 P3: thresholds are per-company. getConfig caches per
     // companyId, so each row/issue below loads its own company's config
     // (never known[0]'s).
-    // TASK-011: statuses fetched once per issue per reconcile pass.
-    const statusCache: IssueStatusCache = new Map();
 
     let rows: Array<Record<string, unknown>> = [];
     try {
@@ -860,12 +918,10 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
         continue;
       }
       const issueId = asString(snapshot.issueId);
-      const companyId =
-        asString(raw.company_id) ??
-        (issueId ? (await getKnownIssues()).find((k) => k.issueId === issueId)?.companyId : undefined);
+      const companyId = asString(raw.company_id);
       const runId = asString(raw.id);
       if (!issueId || !companyId || !runId) continue;
-      await registerKnownIssue(issueId, companyId);
+      rememberIssue(issueId, companyId);
 
       const row: HeartbeatRunRow = {
         runId,
@@ -914,29 +970,42 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
       }
     }
 
-    // Overdue sweep over known issues. Refresh the registry so issues first
-    // seen via heartbeat rows above are swept too (TASK-011 closed check).
-    // TASK-012 P3: thresholds of each entry's own company.
-    for (const entry of await getKnownIssues()) {
-      if (isSettled(entry.issueId)) continue;
-      if (clock() >= deadline) return false;
-      const thresholds: GateThresholds = (await getConfig(entry.companyId)).thresholds;
-      const stages = await getStages(entry.issueId);
-      const meta = await getMeta(entry.issueId);
-      const checked = await reconcileClosedIssue(
-        entry.issueId,
-        entry.companyId,
-        stages,
-        thresholds,
-        statusCache,
-      );
+    return true;
+  }
+
+  type LateStage = { issueId: string; stage: GateStage; overdueMin: number; owner: string };
+
+  /**
+   * One check of a company's issues, for the reconcile and GET overdue alike.
+   * Open issues always get checked; the rest only while time is left. Only an
+   * open issue can be late, so `late` is whole even when `complete` is false.
+   */
+  async function scanIssues(companyId: string, deadline: number): Promise<{ late: LateStage[]; complete: boolean }> {
+    const at = nowIso();
+    const { thresholds } = await getConfig(companyId);
+    const statusCache: IssueStatusCache = new Map();
+    const late: LateStage[] = [];
+    const open = new Set(await listIssueIds(companyId, OPEN_STATUSES));
+    for (const issueId of open) {
+      unsettle(issueId);
+      rememberIssue(issueId, companyId);
+    }
+    for (const issueId of new Set([...open, ...(await companyIssueIds(companyId))])) {
+      if (!open.has(issueId)) {
+        if (isSettled(issueId)) continue;
+        if (clock() >= deadline) return { late, complete: false };
+      }
+      const stages = await getStages(issueId);
+      const meta = await getMeta(issueId);
+      const checked = await reconcileClosedIssue(issueId, companyId, stages, thresholds, statusCache);
       if (checked.closed) continue;
       // Queued work is not late: nobody was asked to start it.
-      if ((await cachedIssueStatus(entry.issueId, entry.companyId, statusCache)).status === "backlog") continue;
+      if ((await cachedIssueStatus(issueId, companyId, statusCache)).status === "backlog") continue;
       for (const item of overdue(checked.stages, new Date(), thresholds, meta.taskThresholdMin)) {
+        late.push({ issueId, stage: item.stage, overdueMin: item.overdueMin, owner: item.owner });
         await recordTrap(
-          entry.issueId,
-          entry.companyId,
+          issueId,
+          companyId,
           makeTrap(
             "overdue",
             at,
@@ -949,47 +1018,20 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
         );
       }
     }
-    return true;
+    return { late, complete: true };
   }
 
   // -------------------------------------------------------------------------
   // HTTP routes (SPEC-001 §3.5)
   // -------------------------------------------------------------------------
 
-  async function companyIssueIds(companyId: string): Promise<string[]> {
-    const ids = new Set<string>();
-    try {
-      const issues = await ctx.issues.list({ companyId, limit: 200, offset: 0 });
-      for (const issue of issues) ids.add(issue.id);
-    } catch (err) {
-      ctx.logger.warn("owner-gate: issue list failed, falling back to known-issues registry", {
-        companyId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-    const known = await getKnownIssues();
-    for (const k of known) if (k.companyId === companyId) ids.add(k.issueId);
-    return [...ids];
-  }
-
-  /** Issues in work, from a short list instead of one read per known issue. */
-  async function openIssueIds(companyId: string): Promise<string[]> {
-    const ids: string[] = [];
-    try {
-      for (let offset = 0; offset < MAX_KNOWN_ISSUES; offset += OPEN_PAGE) {
-        // The host accepts comma-separated statuses; the SDK type names only one.
-        const status = OPEN_STATUSES as "todo";
-        const page = await ctx.issues.list({ companyId, status, limit: OPEN_PAGE, offset });
-        for (const issue of page) ids.push(issue.id);
-        if (page.length < OPEN_PAGE) break;
-      }
-    } catch (err) {
-      ctx.logger.warn("owner-gate: open issue list failed", {
-        companyId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-    return ids;
+  /** An answer built from a partial issue list would read as "nothing is late". */
+  function issuesUnreadable(routeKey: string, err: unknown): GateApiResponse {
+    ctx.logger.warn("owner-gate: issue list unreadable, no answer given", {
+      routeKey,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { status: 503, body: { error: "issue_list_unavailable" } };
   }
 
   async function handleApiRequest(input: GateApiRequestInput): Promise<GateApiResponse> {
@@ -1000,37 +1042,15 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
           const companyId = input.companyId;
           if (!companyId) return { status: 400, body: { error: "Unable to resolve company" } };
           const deadline = clock() + OVERDUE_BUDGET_MS;
-          if (reconcileMissed) await handleJob();
-          const config = await getConfig(companyId);
-          const body: Array<{ issueId: string; stage: GateStage; overdueMin: number; owner: string }> = [];
-          const statusCache: IssueStatusCache = new Map();
-          // Open issues always get checked; the rest only while time is left.
-          const open = new Set(await openIssueIds(companyId));
-          open.forEach(unsettle);
-          for (const issueId of new Set([...open, ...(await companyIssueIds(companyId))])) {
-            if (!open.has(issueId)) {
-              if (isSettled(issueId)) continue;
-              if (clock() >= deadline) {
-                ctx.logger.info("owner-gate: closed issues left for the next overdue request");
-                break;
-              }
-            }
-            const stages = await getStages(issueId);
-            const meta = await getMeta(issueId);
-            const checked = await reconcileClosedIssue(
-              issueId,
-              companyId,
-              stages,
-              config.thresholds,
-              statusCache,
-            );
-            if (checked.closed) continue;
-            if ((await cachedIssueStatus(issueId, companyId, statusCache)).status === "backlog") continue;
-            for (const item of overdue(checked.stages, new Date(), config.thresholds, meta.taskThresholdMin)) {
-              body.push({ issueId, stage: item.stage, overdueMin: item.overdueMin, owner: item.owner });
-            }
+          if (reconcileMissed) await handleJob(false);
+          let scan: Awaited<ReturnType<typeof scanIssues>>;
+          try {
+            scan = await scanIssues(companyId, deadline);
+          } catch (err) {
+            return issuesUnreadable(input.routeKey, err);
           }
-          return { status: 200, body };
+          if (!scan.complete) ctx.logger.info("owner-gate: closed issues left for the next overdue request");
+          return { status: 200, body: scan.late };
         }
 
         case "traps": {
@@ -1039,14 +1059,19 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
           const sinceRaw = input.query.since;
           const since = Array.isArray(sinceRaw) ? sinceRaw[0] : sinceRaw;
           const all: Trap[] = [];
-          for (const issueId of await companyIssueIds(companyId)) {
+          let issueIds: string[];
+          try {
+            issueIds = await companyIssueIds(companyId);
+          } catch (err) {
+            return issuesUnreadable(input.routeKey, err);
+          }
+          for (let i = 0; i < issueIds.length; i += TRAP_READS_AT_ONCE) {
+            const batch = issueIds.slice(i, i + TRAP_READS_AT_ONCE);
+            const found = await Promise.all(batch.map(getTrapsCached));
             // Backfill issueId on traps recorded before TASK-010.
-            all.push(
-              ...(await getTrapsCached(issueId)).map((t) => ({
-                ...t,
-                issueId: t.issueId ?? issueId,
-              })),
-            );
+            found.forEach((traps, n) => {
+              all.push(...traps.map((t) => ({ ...t, issueId: t.issueId ?? batch[n] })));
+            });
           }
           all.sort((a, b) => a.at.localeCompare(b.at));
           return { status: 200, body: trapsSince(all, since ?? null) };
@@ -1114,7 +1139,7 @@ export function createGateHandlers(ctx: GateCtx, options?: { clock?: () => numbe
     }
   }
 
-  return { handleEvent: handleEventThenMissed, handleApiRequest, handleJob, clearConfigCache };
+  return { handleEvent: handleEventThenMissed, handleApiRequest, handleJob: () => handleJob(), clearConfigCache };
 }
 
 export type GateHandlers = ReturnType<typeof createGateHandlers>;
