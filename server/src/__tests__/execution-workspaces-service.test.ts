@@ -614,6 +614,23 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     }
   });
 
+  it("keeps finished shared folders without starting git", async () => {
+    const seed = await seedTerminalWorkspace();
+    const [original] = await db.select().from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+    const shared = { ...original!, mode: "shared_workspace", strategyType: "project_primary", providerType: "local_fs",
+      cwd: seed.repoRoot, providerRef: null, branchName: null, baseRef: null, metadata: { createdByRuntime: false } };
+    await db.delete(executionWorkspaces).where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+    await db.insert(executionWorkspaces).values(Array.from({ length: 50 }, () => ({ ...shared, id: randomUUID() })));
+    const service = executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 });
+    const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+    try {
+      expect(await service.sweepTerminalWorkspaces()).toMatchObject({ checked: 50, archived: 0, skippedUndelivered: 50 });
+      expect(scan).not.toHaveBeenCalled();
+      expect(await service.nextTerminalWorkspaceSweepAt()).toBeNull();
+    } finally { scan.mockRestore(); }
+  });
+
   it("backs off unchanged terminal candidates while unrelated commits wake the worker", async () => {
     await seedTerminalWorkspace();
     let clock = Date.now();

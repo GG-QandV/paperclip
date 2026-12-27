@@ -2264,7 +2264,20 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     git: ExecutionWorkspaceCloseGitReadiness | null,
     precomputedIssueTree?: Awaited<ReturnType<typeof listWorkspaceIssueTree>>,
     deliveryProof?: Extract<GitHubWorkspaceDeliveryResult, { status: "delivered" }>,
+    // A sweep passes one map for all its rows, so rows that share a folder also
+    // share the HEAD read instead of starting a git process each.
+    headByWorkingTree?: Map<string, Promise<string | null>>,
   ) {
+    const readHeadSha = (workspacePath: string) => {
+      let head = headByWorkingTree?.get(workspacePath);
+      if (!head) {
+        head = runGit(["rev-parse", "HEAD"], workspacePath)
+          .then((result) => result.stdout.trim() || null)
+          .catch(() => null);
+        headByWorkingTree?.set(workspacePath, head);
+      }
+      return head;
+    };
     const issueTree = precomputedIssueTree ?? await listWorkspaceIssueTree(workspace);
     const sourceIssue = issueTree.find((issue) => issue.id === workspace.sourceIssueId) ?? null;
     const sourceIssueTerminal = Boolean(sourceIssue && TERMINAL_ISSUE_STATUSES.has(sourceIssue.status));
@@ -2283,9 +2296,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     let mergedPullRequest = false;
     let pullRequestStateUnknown = false;
     const workspaceHeadSha = workspace.providerType === "plugin" ? git?.headSha ?? null : sourceIssueTerminal && git?.repoRoot && git.workspacePath
-      ? await runGit(["rev-parse", "HEAD"], git.workspacePath)
-        .then((result) => result.stdout.trim() || null)
-        .catch(() => null)
+      ? await readHeadSha(git.workspacePath)
       : null;
 
     if (deliveryProof) {
@@ -3892,6 +3903,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       };
       if (targets) for (const id of [...targets.workspaceIds, ...candidates.map(candidate => candidate.workspace.id)]) terminalWorkspaceDeadlines.delete(id);
       const readinessByWorkingTree = new Map<string, ReturnType<typeof inspectWorkspace>>();
+      const headByWorkingTree = new Map<string, Promise<string | null>>();
       const pageWorkspaces = candidates.map(candidate => candidate.workspace);
       const [pageIssueTrees, pageActiveRunWorkspaces, pageLinkedIssueIds] = await Promise.all([
         readPageIssueTrees(pageWorkspaces), readPageActiveRunWorkspaces(pageWorkspaces),
@@ -4197,6 +4209,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           terminalWorkspaceDeadlines.delete(workspace.id);
           continue;
         }
+        // A shared folder without its own branch or base has nothing to merge, so
+        // no inspection can show it delivered. Keep it without starting git, and
+        // set no deadline: an issue change or the next rotation looks again.
+        if (workspace.mode === "shared_workspace" && workspace.providerType === "local_fs" && !remoteWorkspace
+          && !workspace.baseRef && !workspace.branchName) {
+          result.skippedUndelivered += 1;
+          if (!reopenPending) terminalWorkspaceDeadlines.delete(workspace.id);
+          continue;
+        }
         if (remoteWorkspace && isClosedExecutionWorkspaceStatus(workspace.status)) {
           const generation = readExecutionWorkspaceLifecycleGeneration(workspace.metadata);
           try {
@@ -4348,7 +4369,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedUndelivered += 1;
           continue;
         }
-        const assessment = await assessDelivery(workspace, git, issueTree, deliveryProof);
+        const assessment = await assessDelivery(workspace, git, issueTree, deliveryProof, headByWorkingTree);
         if (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal) {
           if (reopenPending) {
             // The source issue left the terminal state, so the reopen transition
